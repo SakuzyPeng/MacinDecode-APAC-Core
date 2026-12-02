@@ -2,7 +2,12 @@
 use crate::{Error, Result};
 use apac_core::ChannelLayout;
 use sha2::{Digest, Sha256};
-use std::{io::Write, str::FromStr};
+use std::{
+    io::Write,
+    str::FromStr,
+    sync::{Arc, mpsc},
+    thread,
+};
 
 /// Float32 output container. WAV automatically becomes RF64 when necessary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,34 +260,45 @@ pub struct PcmWriteResult {
     pub file_sha256: String,
 }
 
-/// Sequential Float32 writer with a bounded conversion buffer and no seeking.
+/// Sequential Float32 writer with bounded conversion blocks and no seeking.
 ///
-/// Samples are interleaved in the source layout. A failed write poisons the
-/// writer; [`Self::finish`] never reports partial output as complete.
+/// Samples are interleaved in the source layout. They are converted and
+/// written on the calling thread, so a write error is returned by the call
+/// that caused it. The written bytes are then hashed in order, in blocks of
+/// at least 128 KiB except the last: the PCM and file SHA-256 digests each run
+/// on a helper thread, overlapping the caller's decoding, and only a few
+/// blocks may wait for them. A failed write poisons the writer;
+/// [`Self::finish`] never reports partial output as complete.
 pub struct PcmWriter<W: Write> {
     writer: W,
     plan: PcmWritePlan,
     frames: u64,
     written_bytes: u64,
-    pcm_hash: Sha256,
-    file_hash: Sha256,
-    buffer: Vec<u8>,
+    /// Written bytes that the digests have not received yet.
+    pending: Vec<u8>,
+    pcm_digest: StreamDigest,
+    file_digest: StreamDigest,
+    /// Whether the file keeps the source channel order.
+    identity: bool,
     failed: bool,
 }
 impl<W: Write> PcmWriter<W> {
     /// Write the validated header. The caller controls destination ownership.
     pub fn new(mut writer: W, plan: PcmWritePlan) -> Result<Self> {
         writer.write_all(&plan.header)?;
-        let mut file_hash = Sha256::new();
-        file_hash.update(&plan.header);
         Ok(Self {
             written_bytes: plan.header.len() as u64,
+            pending: Vec::with_capacity(2 * BLOCK_BYTES),
+            pcm_digest: StreamDigest::start(&[]),
+            file_digest: StreamDigest::start(&plan.header),
+            identity: plan
+                .source_channel_indices
+                .iter()
+                .enumerate()
+                .all(|(output, &source)| output == source),
             writer,
             plan,
             frames: 0,
-            pcm_hash: Sha256::new(),
-            file_hash,
-            buffer: Vec::with_capacity(65536),
             failed: false,
         })
     }
@@ -311,20 +327,46 @@ impl<W: Write> PcmWriter<W> {
         if frames > self.plan.spec.frames {
             return Err(invalid("more frames than declared"));
         }
-        for block in samples.chunks(channels * 64) {
-            self.buffer.clear();
-            for frame in block.chunks_exact(channels) {
-                for &source in &self.plan.source_channel_indices {
-                    self.buffer.extend_from_slice(&frame[source].to_le_bytes());
+        // Each converted chunk is at most BLOCK_BYTES, so `pending` stays
+        // below twice that and never reallocates.
+        let frames_per_chunk = (BLOCK_BYTES / (4 * channels)).max(1);
+        for chunk in samples.chunks(frames_per_chunk * channels) {
+            let start = self.pending.len();
+            self.pending.resize(start + chunk.len() * 4, 0);
+            let bytes = &mut self.pending[start..];
+            if self.identity {
+                for (out, sample) in bytes.chunks_exact_mut(4).zip(chunk) {
+                    out.copy_from_slice(&sample.to_le_bytes());
+                }
+            } else {
+                for (out, frame) in bytes
+                    .chunks_exact_mut(4 * channels)
+                    .zip(chunk.chunks_exact(channels))
+                {
+                    for (out, &source) in out
+                        .chunks_exact_mut(4)
+                        .zip(&self.plan.source_channel_indices)
+                    {
+                        out.copy_from_slice(&frame[source].to_le_bytes());
+                    }
                 }
             }
-            self.writer.write_all(&self.buffer)?;
-            self.pcm_hash.update(&self.buffer);
-            self.file_hash.update(&self.buffer);
-            self.written_bytes += self.buffer.len() as u64;
+            self.writer.write_all(&self.pending[start..])?;
+            self.written_bytes += (chunk.len() * 4) as u64;
+            if self.pending.len() >= BLOCK_BYTES {
+                let block =
+                    std::mem::replace(&mut self.pending, Vec::with_capacity(2 * BLOCK_BYTES));
+                self.hash(block)?;
+            }
         }
         self.frames = frames;
         Ok(())
+    }
+    /// Hand one block of written bytes to both digests.
+    fn hash(&mut self, block: Vec<u8>) -> Result<()> {
+        let block = Arc::new(block);
+        self.pcm_digest.update(&block)?;
+        self.file_digest.update(&block)
     }
     /// Flush and return the sink and final hashes after verifying exact length.
     pub fn finish(mut self) -> Result<(W, PcmWriteResult)> {
@@ -335,14 +377,76 @@ impl<W: Write> PcmWriter<W> {
             return Err(invalid("incomplete PCM output"));
         }
         self.writer.flush()?;
+        let rest = std::mem::take(&mut self.pending);
+        self.hash(rest)?;
+        let pcm_sha256 = self.pcm_digest.finish()?;
+        let file_sha256 = self.file_digest.finish()?;
         Ok((
             self.writer,
             PcmWriteResult {
                 plan: self.plan,
-                pcm_sha256: format!("{:x}", self.pcm_hash.finalize()),
-                file_sha256: format!("{:x}", self.file_hash.finalize()),
+                pcm_sha256,
+                file_sha256,
             },
         ))
+    }
+}
+
+/// Upper bound for one conversion and write, and lower bound for one digest
+/// block except the last, so that many small writes share a thread handoff.
+const BLOCK_BYTES: usize = 128 * 1024;
+/// Blocks a digest thread may have queued before the writer waits for it.
+const QUEUED_BLOCKS: usize = 4;
+
+/// SHA-256 of a byte stream, hashed in order on its own thread. If no thread
+/// can be started, it hashes on the caller's thread with the same result.
+enum StreamDigest {
+    Thread {
+        blocks: mpsc::SyncSender<Arc<Vec<u8>>>,
+        worker: thread::JoinHandle<Sha256>,
+    },
+    Inline(Sha256),
+}
+impl StreamDigest {
+    fn start(prefix: &[u8]) -> Self {
+        let hash = Sha256::new_with_prefix(prefix);
+        let (blocks, received) = mpsc::sync_channel::<Arc<Vec<u8>>>(QUEUED_BLOCKS);
+        let mut state = hash.clone();
+        let worker = thread::Builder::new()
+            .name("apac-pcm-sha256".into())
+            .spawn(move || {
+                for block in received {
+                    state.update(block.as_slice());
+                }
+                state
+            });
+        match worker {
+            Ok(worker) => Self::Thread { blocks, worker },
+            Err(_) => Self::Inline(hash),
+        }
+    }
+    fn update(&mut self, block: &Arc<Vec<u8>>) -> Result<()> {
+        match self {
+            Self::Thread { blocks, .. } => blocks
+                .send(Arc::clone(block))
+                .map_err(|_| invalid("SHA-256 thread stopped")),
+            Self::Inline(hash) => {
+                hash.update(block.as_slice());
+                Ok(())
+            }
+        }
+    }
+    fn finish(self) -> Result<String> {
+        let hash = match self {
+            Self::Thread { blocks, worker } => {
+                drop(blocks);
+                worker
+                    .join()
+                    .map_err(|_| invalid("SHA-256 thread failed"))?
+            }
+            Self::Inline(hash) => hash,
+        };
+        Ok(format!("{:x}", hash.finalize()))
     }
 }
 

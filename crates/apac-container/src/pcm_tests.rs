@@ -348,3 +348,94 @@ fn partial_writes_and_flush_failures_never_produce_success() {
     writer.write_samples(&[1., 2.]).unwrap();
     assert!(writer.finish().is_err());
 }
+
+/// Finite Float32 samples with varied bit patterns.
+fn varied_samples(count: usize) -> Vec<f32> {
+    (0..count as u32)
+        .map(|i| {
+            let bits = i.wrapping_mul(0x9e37_79b9);
+            let value = f32::from_bits(bits);
+            if value.is_finite() {
+                value
+            } else {
+                f32::from_bits(bits & 0xbfff_ffff)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn irregular_writes_across_blocks_match_whole_output_bytes_and_digests() {
+    // 7.1.4 WAV reorders channels; stereo WAV and 24-channel CAF keep them.
+    for (format, base, reordered) in [
+        (PcmFormat::Wav, spec(12, 0), true),
+        (PcmFormat::Wav, spec(2, 0), false),
+        (PcmFormat::Caf, spec(24, 0), false),
+    ] {
+        let channels = base.channels as usize;
+        let block = BLOCK_BYTES / (4 * channels);
+        let calls = [1, 7, block - 1, block, block + 1, 2 * block + 3, 5];
+        let frames: usize = calls.iter().sum();
+        let samples = varied_samples(frames * channels);
+        let plan = PcmWritePlan::new(
+            format,
+            PcmSpec {
+                frames: frames as u64,
+                ..base
+            },
+        )
+        .unwrap();
+        let order = plan.source_channel_indices().to_vec();
+        assert_eq!(order != (0..channels).collect::<Vec<_>>(), reordered);
+        let mut writer = PcmWriter::new(Vec::new(), plan).unwrap();
+        let mut rest = samples.as_slice();
+        for count in calls {
+            let (now, later) = rest.split_at(count * channels);
+            writer.write_samples(now).unwrap();
+            rest = later;
+        }
+        let (raw, result) = writer.finish().unwrap();
+        let expected: Vec<u8> = samples
+            .chunks_exact(channels)
+            .flat_map(|frame| order.iter().flat_map(|&c| frame[c].to_le_bytes()))
+            .collect();
+        let (header, data) = raw.split_at(raw.len() - expected.len());
+        assert_eq!(header, result.plan.header);
+        assert_eq!(data, expected);
+        assert_eq!(result.plan.file_bytes(), raw.len() as u64);
+        assert_eq!(
+            result.pcm_sha256,
+            format!("{:x}", Sha256::digest(&expected))
+        );
+        assert_eq!(result.file_sha256, format!("{:x}", Sha256::digest(&raw)));
+    }
+}
+
+#[test]
+fn threaded_and_inline_stream_digests_match_one_shot_hashes() {
+    let data: Vec<u8> = (0..400_000u32)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+        .collect();
+    let mut threaded = StreamDigest::start(b"header");
+    assert!(matches!(threaded, StreamDigest::Thread { .. }));
+    let mut inline = StreamDigest::Inline(Sha256::new_with_prefix(b"header"));
+    let mut rest = data.as_slice();
+    // More blocks than a digest thread queues, including empty blocks.
+    let full = BLOCK_BYTES;
+    for count in [0, 1, 63, 64, 65, 0, 4096, full, 1, full - 1, 7] {
+        let (now, later) = rest.split_at(count);
+        let block = Arc::new(now.to_vec());
+        threaded.update(&block).unwrap();
+        inline.update(&block).unwrap();
+        rest = later;
+    }
+    let block = Arc::new(rest.to_vec());
+    threaded.update(&block).unwrap();
+    inline.update(&block).unwrap();
+    let expected = format!(
+        "{:x}",
+        Sha256::digest([b"header".as_slice(), &data].concat())
+    );
+    assert_eq!(threaded.finish().unwrap(), expected);
+    assert_eq!(inline.finish().unwrap(), expected);
+}

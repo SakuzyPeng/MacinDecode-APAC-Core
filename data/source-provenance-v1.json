@@ -9,7 +9,7 @@
   },
   "test_input_scope": "Artificial wire inputs and implementation regression fixtures; not independent mathematical truth.",
   "numerical_consumers": {
-    "crates/apac-core/src/frame/hoa_salient.rs": "b49dea70a3c601f5ee4bace7b100c8fa2ce8e74d232ddc549a4120e6390ba723",
+    "crates/apac-core/src/frame/hoa_salient.rs": "d1f481536588e79fbd3d97f224a12bc9ec50fbd93763ee1439bfb628014e515e",
     "crates/apac-core/src/frame/hoa_source.rs": "10e78a696c55302bc43b1db9dcc8cd51c83ce5cbf1a32b62b00df347d92b0415",
     "crates/apac-core/src/frame/hoa_additive.rs": "dda8e597c27b3b4966da8c826dbfe0b0afeffb91e5c1a755e2ec19a971de77b9",
     "crates/apac-core/src/synthesis/channels.rs": "8c73396f40a1d1df3baa20a61f1b62b15cfdcc37fbc7e7b7b57010c486885cfa",

@@ -272,38 +272,48 @@ pub(super) fn component_information(
         .collect()
 }
 impl SalientSpatialData {
-    pub(super) fn bands_for_line(&self, line: usize, short: bool) -> Vec<usize> {
-        let position = if self.unrounded_subbands == Some(true) && short {
+    /// The frequency position of `line` in the subband ordering.
+    fn line_frequency(&self, line: usize, short: bool) -> usize {
+        if self.unrounded_subbands == Some(true) && short {
             (line % 128) * 8 + line / 128
         } else if short {
             line % 128
         } else {
             line
-        };
-        self.bands_for_frequency(position)
+        }
+    }
+    pub(super) fn bands_for_line(&self, line: usize, short: bool) -> Vec<usize> {
+        self.bands_for_frequency(self.line_frequency(line, short))
+    }
+    /// [`Self::bands_for_line`] into a buffer reused across lines.
+    pub(super) fn bands_for_line_into(&self, line: usize, short: bool, bands: &mut Vec<usize>) {
+        bands.clear();
+        bands.extend(self.component_bands(self.line_frequency(line, short)));
     }
     pub(super) fn bands_for_frequency(&self, frequency: usize) -> Vec<usize> {
-        (0..self.component_count.unwrap_or(5))
-            .map(|sc| {
-                let ends = self.component_subbands.as_ref().map_or(
+        self.component_bands(frequency).collect()
+    }
+    /// The subband of each component that contains `frequency`.
+    fn component_bands(&self, frequency: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..self.component_count.unwrap_or(5)).map(move |sc| {
+            let ends = self.component_subbands.as_ref().map_or(
+                if self.unrounded_subbands == Some(true) {
+                    self.subband_ends.as_slice()
+                } else {
+                    self.lines_per_window.as_slice()
+                },
+                |grids| {
                     if self.unrounded_subbands == Some(true) {
-                        self.subband_ends.as_slice()
+                        &grids[sc].subband_ends
                     } else {
-                        self.lines_per_window.as_slice()
-                    },
-                    |grids| {
-                        if self.unrounded_subbands == Some(true) {
-                            &grids[sc].subband_ends
-                        } else {
-                            &grids[sc].lines_per_window
-                        }
-                    },
-                );
-                ends.iter()
-                    .position(|&end| frequency < end)
-                    .expect("covered component frequency")
-            })
-            .collect()
+                        &grids[sc].lines_per_window
+                    }
+                },
+            );
+            ends.iter()
+                .position(|&end| frequency < end)
+                .expect("covered component frequency")
+        })
     }
     pub(super) fn descriptor_offsets(&self) -> Vec<usize> {
         let mut offset = 0;
@@ -792,33 +802,53 @@ pub(super) fn restore(
         .expect("common window");
     // All validated carriers have 1024 lines; retaining this frequency-major
     // traversal preserves each component's interval and the numerical order.
+    // What depends on neither the line nor the coefficient is looked up once
+    // per packet, and each line's bands, descriptor rows and samples once per
+    // line; every product and sum, and the first error, are unchanged.
+    let offset = ambient_selection.map_or(0, <[u8]>::len);
+    // flag_d=false: selected ambient coefficients replace the salient result.
+    let ambient: Vec<Option<usize>> = (0..coefficients)
+        .map(|k| {
+            ambient_selection.and_then(|m| m.iter().position(|&index| usize::from(index) == k))
+        })
+        .collect();
+    let restored = ambient.iter().any(Option::is_none);
+    let means: Vec<f64> = (0..coefficients)
+        .map(|k| {
+            if add_mean && ambient[k].is_none() {
+                super::hoa_controls::mean(k)
+            } else {
+                0.
+            }
+        })
+        .collect();
+    let (mut bands, mut rows, mut samples) = (Vec::new(), Vec::new(), Vec::new());
     for (line, _) in sources[0].iter().enumerate() {
-        let bands = data.bands_for_line(line, block == 2);
-        for (k, out) in output.iter_mut().enumerate() {
-            // flag_d=false: selected ambient coefficients replace the salient result.
+        rows.clear();
+        samples.clear();
+        if restored {
+            data.bands_for_line_into(line, block == 2, &mut bands);
+            for (sc, &band) in bands.iter().enumerate() {
+                samples.push(f64::from(sources[sc + offset][line]));
+                rows.push(state.history[sc][band].as_slice());
+            }
+        }
+        for ((k, out), slot) in output.iter_mut().enumerate().zip(&ambient) {
             // Their transport samples already passed the SQ/TNS/BWE2 finite checks.
-            if let Some(slot) =
-                ambient_selection.and_then(|m| m.iter().position(|&index| usize::from(index) == k))
-            {
+            if let Some(slot) = *slot {
                 let value = sources[slot][line];
                 out.scaled[line] = if value == 0. { 0. } else { value };
                 continue;
             }
-            let mut sum = if add_mean {
-                super::hoa_controls::mean(k)
-            } else {
-                0.
-            };
+            let mut sum = means[k];
             let mut compensated = super::hoa_additive::Sum::default();
             if add_mean {
                 compensated.add(sum);
             }
-            for (sc, &band) in bands.iter().enumerate() {
-                let sample =
-                    f64::from(sources[sc + ambient_selection.map_or(0, <[u8]>::len)][line]);
+            for (row, &sample) in rows.iter().zip(&samples) {
                 // Qualified lower-order descriptors have no higher ACN entries.
                 // This is structural zero extension, not recovery from a missing payload.
-                let descriptor = state.history[sc][band].get(k).copied().unwrap_or(0.);
+                let descriptor = row.get(k).copied().unwrap_or(0.);
                 let product = descriptor * sample;
                 if coefficients > 16 {
                     compensated.add(product);

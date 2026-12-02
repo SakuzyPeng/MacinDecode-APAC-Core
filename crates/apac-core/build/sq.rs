@@ -12,8 +12,9 @@ struct Book {
     bits: Vec<usize>,
 }
 
-/// Emits a codebook's arrays plus its trie; returns (codebook expr, trie expr).
-/// Codebooks that only tests read are compiled into test builds only.
+/// Emits a codebook's arrays plus its trie and the trie's lookup table;
+/// returns (codebook expr, trie expr). Codebooks that only tests read are
+/// compiled into test builds only.
 fn book(out: &mut Output, name: &str, book: &Book, test_only: bool) -> (String, String) {
     if test_only {
         out.test_only();
@@ -24,6 +25,12 @@ fn book(out: &mut Output, name: &str, book: &Book, test_only: bool) -> (String, 
     }
     let bits = out.array(false, &format!("{name}_BITS"), "usize", &book.bits);
     let nodes = trie_build::build(&book.codes, &book.bits);
+    let lookup = out.array(
+        false,
+        &format!("{name}_LOOKUP"),
+        "u32",
+        trie_build::lookup(&nodes),
+    );
     let trie = out.array(
         false,
         &format!("{name}_TRIE"),
@@ -32,7 +39,7 @@ fn book(out: &mut Output, name: &str, book: &Book, test_only: bool) -> (String, 
     );
     (
         format!("crate::tables::Codebook {{ codes: &{codes}, bits: &{bits} }}"),
-        format!("crate::tables::Trie::from_static(&{trie})"),
+        format!("crate::tables::Trie::with_lookup(&{trie}, &{lookup})"),
     )
 }
 

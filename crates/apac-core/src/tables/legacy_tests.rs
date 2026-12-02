@@ -164,6 +164,214 @@ fn cac_codebooks_tries_and_math_identity_match_the_json_loader() {
     assert_eq!(crate::frame::cac_math_sha256(), math.tables_sha256);
 }
 
+/// The tries that carry lookup tables, with their codebooks.
+fn lookup_books() -> Vec<(&'static super::Trie, &'static [u32], &'static [usize])> {
+    let books = core::iter::once(&super::SQ_SCALEFACTOR)
+        .chain(&super::SQ_SPECTRAL)
+        .chain([&super::CAC_GAIN, &super::CAC_REPEAT]);
+    super::SQ_TRIES
+        .iter()
+        .chain(&super::CAC_TRIES)
+        .zip(books)
+        .map(|(trie, book)| (trie, book.codes, book.bits))
+        .collect()
+}
+
+/// The former `Trie::read`, kept verbatim as the reference for decoding
+/// through the lookup tables.
+fn reference_read(
+    nodes: &[[u16; 3]],
+    bits: &mut crate::config::bits::BitReader<'_>,
+) -> Result<usize, crate::config::ParseError> {
+    let start = bits.position();
+    let mut node = 0;
+    loop {
+        let [zero, one, symbol] = nodes[node];
+        if symbol != super::trie_build::NO_SYMBOL {
+            return Ok(usize::from(symbol));
+        }
+        let next = if bits.read(1)? == 0 { zero } else { one };
+        if next == 0 {
+            return Err(crate::config::ParseError::new(
+                start,
+                "huffman",
+                "invalid Huffman prefix",
+            ));
+        }
+        node = usize::from(next);
+    }
+}
+
+fn push_bits(out: &mut Vec<bool>, value: u32, width: usize) {
+    out.extend((0..width).rev().map(|bit| (value >> bit) & 1 != 0));
+}
+fn packed(bits: &[bool]) -> Vec<u8> {
+    let mut data = vec![0; bits.len().div_ceil(8)];
+    for (i, &bit) in bits.iter().enumerate() {
+        data[i / 8] |= u8::from(bit) << (7 - i % 8);
+    }
+    data
+}
+
+/// Every entry equals the walk of its prefix, derived here from the
+/// codewords: the codeword that ends inside the prefix, the node a longer
+/// codeword passes after it, or no codeword at all.
+#[test]
+fn sq_and_cac_lookup_tables_match_their_codebooks() {
+    use super::trie_build::{LUT_BITS, LUT_LEAF, LUT_LENGTH_SHIFT, LUT_NODE};
+    let books = lookup_books();
+    assert_eq!(books.len(), 14);
+    let mut entries = [0; 3];
+    for (trie, codes, bits) in books {
+        let table = trie.lookup().expect("lookup table");
+        assert_eq!(table.len(), 1 << LUT_BITS);
+        for (prefix, &entry) in (0u32..).zip(table) {
+            let short = codes.iter().zip(bits).position(|(&code, &width)| {
+                width <= LUT_BITS && prefix >> (LUT_BITS - width) == code
+            });
+            let long = codes
+                .iter()
+                .zip(bits)
+                .any(|(&code, &width)| width > LUT_BITS && code >> (width - LUT_BITS) == prefix);
+            let expected = if let Some(symbol) = short {
+                entries[0] += 1;
+                LUT_LEAF | ((bits[symbol] as u32) << LUT_LENGTH_SHIFT) | symbol as u32
+            } else if long {
+                entries[1] += 1;
+                let mut node = 0;
+                for shift in (0..LUT_BITS).rev() {
+                    node = usize::from(trie.nodes()[node][((prefix >> shift) & 1) as usize]);
+                }
+                assert_eq!(trie.nodes()[node][2], super::trie_build::NO_SYMBOL);
+                LUT_NODE | node as u32
+            } else {
+                entries[2] += 1;
+                0
+            };
+            assert_eq!(entry, expected, "prefix {prefix:09b}");
+        }
+    }
+    // Every SQ and CAC codebook is a complete prefix code, so no table entry
+    // is an invalid prefix; codewords longer than the table continue at 183
+    // internal nodes.
+    assert_eq!(entries, [6985, 183, 0]);
+}
+
+/// Each codeword, at each bit phase and followed by at least 32 bits,
+/// decodes through the table alone and consumes exactly its length.
+#[test]
+fn every_codeword_decodes_through_the_lookup_at_every_bit_phase() {
+    use crate::config::bits::BitReader;
+    let mut words = 0;
+    for (trie, codes, bits) in lookup_books() {
+        for (symbol, (&code, &width)) in codes.iter().zip(bits).enumerate() {
+            for phase in 0..8 {
+                let mut stream = vec![];
+                push_bits(&mut stream, 0x55, phase);
+                push_bits(&mut stream, code, width);
+                push_bits(&mut stream, 0xa5c3_f00f, 32);
+                push_bits(&mut stream, 0x5a, 8);
+                let bytes = packed(&stream);
+                let mut reader = BitReader::new(&bytes);
+                reader.skip(phase).unwrap();
+                assert_eq!(trie.read_window(&mut reader), Some(symbol));
+                assert_eq!(reader.position(), phase + width);
+                assert_eq!(reader.read(32).unwrap(), 0xa5c3_f00f);
+                let mut reader = BitReader::new(&bytes);
+                reader.skip(phase).unwrap();
+                assert_eq!(trie.read(&mut reader).unwrap(), symbol);
+                assert_eq!(reader.position(), phase + width);
+                words += 1;
+            }
+        }
+    }
+    assert_eq!(words, 8 * (121 + 1241 + 35 + 44));
+}
+
+/// Decoding through the tables returns the result, the position and any
+/// error of the former bit-by-bit walk: from every bit of a pseudo-random
+/// stream under three ends, and after every invalid or incomplete prefix.
+/// The SQ and CAC codes are complete, so an incomplete code is added to
+/// reach invalid prefixes inside and beyond the table width.
+#[test]
+fn lookup_decoding_matches_the_bit_by_bit_walk() {
+    use super::trie_build::{self, LUT_BITS, LUT_NODE};
+    use crate::config::bits::BitReader;
+    // No codeword starts with 1111, nor with 1110 unless 111011 follows.
+    let nodes: &'static [trie_build::Node] = Box::leak(
+        trie_build::build(&[0b0, 0b10, 0b110, 0b11_1011_1011], &[1, 2, 3, 10]).into_boxed_slice(),
+    );
+    let table: [u32; 1 << LUT_BITS] = trie_build::lookup(nodes).try_into().unwrap();
+    let incomplete: &'static super::Trie = Box::leak(Box::new(super::Trie::with_lookup(
+        nodes,
+        Box::leak(Box::new(table)),
+    )));
+    let mut tries: Vec<&super::Trie> = lookup_books().into_iter().map(|book| book.0).collect();
+    tries.push(incomplete);
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let data: Vec<u8> = (0..96)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 56) as u8
+        })
+        .collect();
+    let compare = |trie: &super::Trie, data: &[u8], end: usize, start: usize| {
+        let mut fast = BitReader::new(data);
+        fast.set_end(end).unwrap();
+        fast.skip(start).unwrap();
+        let mut slow = BitReader::new(data);
+        slow.set_end(end).unwrap();
+        slow.skip(start).unwrap();
+        let expected = reference_read(trie.nodes(), &mut slow);
+        let actual = trie.read(&mut fast);
+        assert_eq!(
+            format!("{actual:?}"),
+            format!("{expected:?}"),
+            "{end} {start}"
+        );
+        assert_eq!(fast.position(), slow.position(), "{end} {start}");
+        expected.err().map(|e| e.kind)
+    };
+    let mut decoded = 0;
+    let mut errors = BTreeMap::new();
+    let mut count = |kind: Option<&'static str>| {
+        decoded += 1;
+        if let Some(kind) = kind {
+            *errors.entry(kind).or_insert(0) += 1;
+        }
+    };
+    for &trie in &tries {
+        for end in [data.len() * 8, data.len() * 8 - 13, 40] {
+            for start in 0..=end {
+                count(compare(trie, &data, end, start));
+            }
+        }
+        // Prefixes the table cannot finish, followed by all-zero and all-one
+        // continuations: invalid prefixes must fail exactly as before, and
+        // codewords past the table must complete through the nodes.
+        for (prefix, &entry) in (0u32..).zip(trie.lookup().unwrap()) {
+            if entry != 0 && entry & LUT_NODE == 0 {
+                continue;
+            }
+            for fill in [0, u32::MAX] {
+                let mut stream = vec![];
+                push_bits(&mut stream, prefix, LUT_BITS);
+                push_bits(&mut stream, fill, 32);
+                push_bits(&mut stream, fill, 8);
+                let bytes = packed(&stream);
+                count(compare(trie, &bytes, bytes.len() * 8, 0));
+            }
+        }
+    }
+    assert_eq!(decoded, 23_984);
+    assert_eq!(
+        errors,
+        BTreeMap::from([("huffman", 392), ("truncated", 167)])
+    );
+}
+
 #[test]
 fn tns_reflections_match_the_json_loader() {
     #[derive(Deserialize)]

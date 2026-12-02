@@ -13,21 +13,49 @@ pub mod packed;
 pub mod trie_build;
 
 /// MSB-first Huffman decoding trie; see [`trie_build`] for the node layout.
-pub struct Trie(&'static [trie_build::Node]);
+///
+/// An optional lookup table holds the walk of every [`trie_build::LUT_BITS`]-bit
+/// prefix, so most codewords decode with one table read instead of one node
+/// per bit. Decoding through the table returns the same symbols and positions
+/// as the bit-by-bit walk, which still handles every case that can fail.
+pub struct Trie {
+    nodes: &'static [trie_build::Node],
+    lookup: Option<&'static [u32; 1 << trie_build::LUT_BITS]>,
+}
 
 impl Trie {
     pub const fn from_static(nodes: &'static [trie_build::Node]) -> Self {
-        Self(nodes)
+        Self {
+            nodes,
+            lookup: None,
+        }
+    }
+    /// `lookup` must be [`trie_build::lookup`] of `nodes`.
+    pub const fn with_lookup(
+        nodes: &'static [trie_build::Node],
+        lookup: &'static [u32; 1 << trie_build::LUT_BITS],
+    ) -> Self {
+        Self {
+            nodes,
+            lookup: Some(lookup),
+        }
     }
     #[cfg(test)]
     pub fn nodes(&self) -> &[trie_build::Node] {
-        self.0
+        self.nodes
+    }
+    #[cfg(test)]
+    pub fn lookup(&self) -> Option<&[u32]> {
+        self.lookup.map(|table| table.as_slice())
     }
     pub fn read(&self, bits: &mut BitReader<'_>) -> Result<usize, ParseError> {
+        if let Some(symbol) = self.read_window(bits) {
+            return Ok(symbol);
+        }
         let start = bits.position();
         let mut node = 0;
         loop {
-            let [zero, one, symbol] = self.0[node];
+            let [zero, one, symbol] = self.nodes[node];
             if symbol != trie_build::NO_SYMBOL {
                 return Ok(usize::from(symbol));
             }
@@ -36,6 +64,48 @@ impl Trie {
                 return Err(ParseError::new(start, "huffman", "invalid Huffman prefix"));
             }
             node = usize::from(next);
+        }
+    }
+    /// The symbol of a complete codeword within the next 32 bits, consuming
+    /// exactly its length. Nothing is consumed otherwise: fewer than 32 bits
+    /// left, an invalid prefix or a longer codeword fall back to the walk in
+    /// [`Self::read`], which reports any error from the original position.
+    fn read_window(&self, bits: &mut BitReader<'_>) -> Option<usize> {
+        use trie_build::{
+            LUT_BITS, LUT_LEAF, LUT_LENGTH_MASK, LUT_LENGTH_SHIFT, LUT_NODE, LUT_VALUE_MASK,
+            NO_SYMBOL,
+        };
+        let lookup = self.lookup?;
+        let window = bits.peek32()?;
+        let entry = lookup[(window >> (32 - LUT_BITS)) as usize];
+        if entry & LUT_LEAF != 0 {
+            bits.advance(((entry >> LUT_LENGTH_SHIFT) & LUT_LENGTH_MASK) as usize);
+            return Some((entry & LUT_VALUE_MASK) as usize);
+        }
+        if entry & LUT_NODE == 0 {
+            return None;
+        }
+        let mut node = (entry & LUT_VALUE_MASK) as usize;
+        let mut used = LUT_BITS;
+        loop {
+            let [zero, one, symbol] = self.nodes[node];
+            if symbol != NO_SYMBOL {
+                bits.advance(used);
+                return Some(usize::from(symbol));
+            }
+            if used == 32 {
+                return None;
+            }
+            let next = if (window >> (31 - used)) & 1 == 0 {
+                zero
+            } else {
+                one
+            };
+            if next == 0 {
+                return None;
+            }
+            node = usize::from(next);
+            used += 1;
         }
     }
 }

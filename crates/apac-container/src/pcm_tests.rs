@@ -412,6 +412,20 @@ fn irregular_writes_across_blocks_match_whole_output_bytes_and_digests() {
 }
 
 #[test]
+fn writer_can_be_moved_into_catch_unwind() {
+    fn require_ref_unwind_safe<T: std::panic::RefUnwindSafe>(_: &T) {}
+
+    let plan = PcmWritePlan::new(PcmFormat::Wav, spec(2, 1)).unwrap();
+    let mut writer = PcmWriter::new(Vec::new(), plan).unwrap();
+    require_ref_unwind_safe(&writer);
+    writer.write_samples(&[1., -1.]).unwrap();
+    let (raw, result) = std::panic::catch_unwind(move || writer.finish())
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.file_sha256, format!("{:x}", Sha256::digest(&raw)));
+}
+
+#[test]
 fn single_block_exports_hash_inline_including_at_the_block_boundary() {
     let block_frames = BLOCK_BYTES / 8;
     for frames in [0, 1, block_frames - 1, block_frames] {

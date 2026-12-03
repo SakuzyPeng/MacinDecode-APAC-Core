@@ -4,6 +4,7 @@ use apac_core::ChannelLayout;
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
+    panic::AssertUnwindSafe,
     str::FromStr,
     sync::{Arc, mpsc},
     thread,
@@ -409,7 +410,8 @@ fn pending_buffer(remaining: u64) -> Vec<u8> {
 enum StreamDigest {
     Thread {
         blocks: mpsc::SyncSender<Arc<Vec<u8>>>,
-        worker: thread::JoinHandle<Sha256>,
+        // The worker owns its hash. The writer can only consume the handle to join it.
+        worker: AssertUnwindSafe<thread::JoinHandle<Sha256>>,
     },
     Inline(Sha256),
 }
@@ -430,7 +432,10 @@ impl StreamDigest {
                 state
             });
         match worker {
-            Ok(worker) => Self::Thread { blocks, worker },
+            Ok(worker) => Self::Thread {
+                blocks,
+                worker: AssertUnwindSafe(worker),
+            },
             Err(_) => Self::Inline(hash),
         }
     }
@@ -447,7 +452,10 @@ impl StreamDigest {
     }
     fn finish(self) -> Result<String> {
         let hash = match self {
-            Self::Thread { blocks, worker } => {
+            Self::Thread {
+                blocks,
+                worker: AssertUnwindSafe(worker),
+            } => {
                 drop(blocks);
                 worker
                     .join()

@@ -264,11 +264,10 @@ pub struct PcmWriteResult {
 ///
 /// Samples are interleaved in the source layout. They are converted and
 /// written on the calling thread, so a write error is returned by the call
-/// that caused it. The written bytes are then hashed in order, in blocks of
-/// at least 128 KiB except the last: the PCM and file SHA-256 digests each run
-/// on a helper thread, overlapping the caller's decoding, and only a few
-/// blocks may wait for them. A failed write poisons the writer;
-/// [`Self::finish`] never reports partial output as complete.
+/// that caused it. PCM payloads up to 128 KiB are hashed on the caller's
+/// thread. For larger payloads, each SHA-256 digest can run on a helper
+/// thread with a bounded queue of blocks in write order. A failed write
+/// poisons the writer and [`Self::finish`] rejects incomplete output.
 pub struct PcmWriter<W: Write> {
     writer: W,
     plan: PcmWritePlan,
@@ -286,11 +285,12 @@ impl<W: Write> PcmWriter<W> {
     /// Write the validated header. The caller controls destination ownership.
     pub fn new(mut writer: W, plan: PcmWritePlan) -> Result<Self> {
         writer.write_all(&plan.header)?;
+        let audio_bytes = plan.audio_bytes();
         Ok(Self {
             written_bytes: plan.header.len() as u64,
-            pending: Vec::with_capacity(2 * BLOCK_BYTES),
-            pcm_digest: StreamDigest::start(&[]),
-            file_digest: StreamDigest::start(&plan.header),
+            pending: pending_buffer(audio_bytes),
+            pcm_digest: StreamDigest::start(&[], audio_bytes),
+            file_digest: StreamDigest::start(&plan.header, audio_bytes),
             identity: plan
                 .source_channel_indices
                 .iter()
@@ -354,8 +354,8 @@ impl<W: Write> PcmWriter<W> {
             self.writer.write_all(&self.pending[start..])?;
             self.written_bytes += (chunk.len() * 4) as u64;
             if self.pending.len() >= BLOCK_BYTES {
-                let block =
-                    std::mem::replace(&mut self.pending, Vec::with_capacity(2 * BLOCK_BYTES));
+                let remaining = self.plan.file_bytes - self.written_bytes;
+                let block = std::mem::replace(&mut self.pending, pending_buffer(remaining));
                 self.hash(block)?;
             }
         }
@@ -377,8 +377,10 @@ impl<W: Write> PcmWriter<W> {
             return Err(invalid("incomplete PCM output"));
         }
         self.writer.flush()?;
-        let rest = std::mem::take(&mut self.pending);
-        self.hash(rest)?;
+        if !self.pending.is_empty() {
+            let rest = std::mem::take(&mut self.pending);
+            self.hash(rest)?;
+        }
         let pcm_sha256 = self.pcm_digest.finish()?;
         let file_sha256 = self.file_digest.finish()?;
         Ok((
@@ -398,6 +400,10 @@ const BLOCK_BYTES: usize = 128 * 1024;
 /// Blocks a digest thread may have queued before the writer waits for it.
 const QUEUED_BLOCKS: usize = 4;
 
+fn pending_buffer(remaining: u64) -> Vec<u8> {
+    Vec::with_capacity(remaining.min((2 * BLOCK_BYTES) as u64) as usize)
+}
+
 /// SHA-256 of a byte stream, hashed in order on its own thread. If no thread
 /// can be started, it hashes on the caller's thread with the same result.
 enum StreamDigest {
@@ -408,8 +414,11 @@ enum StreamDigest {
     Inline(Sha256),
 }
 impl StreamDigest {
-    fn start(prefix: &[u8]) -> Self {
+    fn start(prefix: &[u8], audio_bytes: u64) -> Self {
         let hash = Sha256::new_with_prefix(prefix);
+        if audio_bytes <= BLOCK_BYTES as u64 {
+            return Self::Inline(hash);
+        }
         let (blocks, received) = mpsc::sync_channel::<Arc<Vec<u8>>>(QUEUED_BLOCKS);
         let mut state = hash.clone();
         let worker = thread::Builder::new()

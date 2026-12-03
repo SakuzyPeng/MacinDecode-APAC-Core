@@ -412,11 +412,27 @@ fn irregular_writes_across_blocks_match_whole_output_bytes_and_digests() {
 }
 
 #[test]
+fn single_block_exports_hash_inline_including_at_the_block_boundary() {
+    let block_frames = BLOCK_BYTES / 8;
+    for frames in [0, 1, block_frames - 1, block_frames] {
+        let plan = PcmWritePlan::new(PcmFormat::Wav, spec(2, frames as u64)).unwrap();
+        let mut writer = PcmWriter::new(Vec::new(), plan).unwrap();
+        assert!(matches!(writer.pcm_digest, StreamDigest::Inline(_)));
+        assert!(matches!(writer.file_digest, StreamDigest::Inline(_)));
+        writer.write_samples(&varied_samples(frames * 2)).unwrap();
+        let (raw, result) = writer.finish().unwrap();
+        let pcm = &raw[result.plan.header.len()..];
+        assert_eq!(result.pcm_sha256, format!("{:x}", Sha256::digest(pcm)));
+        assert_eq!(result.file_sha256, format!("{:x}", Sha256::digest(&raw)));
+    }
+}
+
+#[test]
 fn threaded_and_inline_stream_digests_match_one_shot_hashes() {
     let data: Vec<u8> = (0..400_000u32)
         .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
         .collect();
-    let mut threaded = StreamDigest::start(b"header");
+    let mut threaded = StreamDigest::start(b"header", data.len() as u64);
     assert!(matches!(threaded, StreamDigest::Thread { .. }));
     let mut inline = StreamDigest::Inline(Sha256::new_with_prefix(b"header"));
     let mut rest = data.as_slice();

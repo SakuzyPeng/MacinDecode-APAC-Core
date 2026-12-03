@@ -334,21 +334,18 @@ impl<W: Write> PcmWriter<W> {
         for chunk in samples.chunks(frames_per_chunk * channels) {
             let start = self.pending.len();
             self.pending.resize(start + chunk.len() * 4, 0);
-            let bytes = &mut self.pending[start..];
+            let (words, _) = self.pending[start..].as_chunks_mut::<4>();
             if self.identity {
-                for (out, sample) in bytes.chunks_exact_mut(4).zip(chunk) {
-                    out.copy_from_slice(&sample.to_le_bytes());
+                for (out, sample) in words.iter_mut().zip(chunk) {
+                    *out = sample.to_le_bytes();
                 }
             } else {
-                for (out, frame) in bytes
-                    .chunks_exact_mut(4 * channels)
+                for (out, frame) in words
+                    .chunks_exact_mut(channels)
                     .zip(chunk.chunks_exact(channels))
                 {
-                    for (out, &source) in out
-                        .chunks_exact_mut(4)
-                        .zip(&self.plan.source_channel_indices)
-                    {
-                        out.copy_from_slice(&frame[source].to_le_bytes());
+                    for (out, &source) in out.iter_mut().zip(&self.plan.source_channel_indices) {
+                        *out = frame[source].to_le_bytes();
                     }
                 }
             }

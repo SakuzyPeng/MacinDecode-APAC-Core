@@ -28,6 +28,15 @@ impl PacketCursor {
     }
 }
 
+/// A validated entry in the packet table. A scanner can wait for buffer
+/// space before reading its payload.
+#[derive(Clone, Copy)]
+pub(crate) struct PacketRange {
+    index: u64,
+    offset: u64,
+    pub(crate) bytes: usize,
+}
+
 enum Format {
     Caf { pakt: Chunk, data: Chunk },
     Mp4 { file_bytes: u64 },
@@ -100,23 +109,27 @@ impl<R: Source> Media<R> {
         cursor: &mut PacketCursor,
         out: &mut Vec<u8>,
     ) -> Result<Option<u64>> {
-        let index = cursor.packet();
         let mut next = *cursor;
-        let Some((offset, size)) = self.next_range(&mut next)? else {
+        let Some(range) = self.next_range(&mut next)? else {
             return Ok(None);
         };
+        self.read_payload(range, out)?;
+        *cursor = next;
+        Ok(Some(range.index))
+    }
+    /// Read the payload of an entry returned by `next_range`.
+    pub(crate) fn read_payload(&mut self, range: PacketRange, out: &mut Vec<u8>) -> Result<()> {
         let (operation, tag) = match self.format {
             Format::Caf { .. } => ("CAF input", b"data"),
             Format::Mp4 { .. } => ("MP4 input", b"mdat"),
         };
-        out.resize(size as usize, 0);
-        read_at(&mut self.file, operation, tag, offset, out).map_err(|mut e| {
-            e.packet_index = Some(index);
+        out.resize(range.bytes, 0);
+        read_at(&mut self.file, operation, tag, range.offset, out).map_err(|mut e| {
+            e.packet_index = Some(range.index);
             e
         })?;
-        *cursor = next;
-        self.track.max_packet_bytes = self.track.max_packet_bytes.max(size as u32);
-        Ok(Some(index))
+        self.track.max_packet_bytes = self.track.max_packet_bytes.max(range.bytes as u32);
+        Ok(())
     }
     /// Check the remaining table entries and their data bounds, including
     /// the table end, without reading audio or moving the caller's cursor.
@@ -125,7 +138,7 @@ impl<R: Source> Media<R> {
         Ok(())
     }
     /// Advance one table entry atomically, without reading its payload.
-    fn next_range(&mut self, cursor: &mut PacketCursor) -> Result<Option<(u64, u64)>> {
+    pub(crate) fn next_range(&mut self, cursor: &mut PacketCursor) -> Result<Option<PacketRange>> {
         let index = cursor.packet();
         let count = self.track.packet_count;
         let mut next = cursor.0;
@@ -150,7 +163,11 @@ impl<R: Source> Media<R> {
             e
         })?;
         cursor.0 = next;
-        Ok(range)
+        Ok(range.map(|(offset, size)| PacketRange {
+            index,
+            offset,
+            bytes: size as usize,
+        }))
     }
     /// Whether the metadata known at opening matches. This does not compare
     /// packet payloads or the deferred packet-table entries.

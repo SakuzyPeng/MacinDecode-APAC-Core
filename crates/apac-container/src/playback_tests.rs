@@ -964,6 +964,83 @@ fn scan_workers_are_limited_by_the_request_remaining_packets_and_available_cpus(
 }
 
 #[test]
+fn scan_ahead_bounds_payload_bytes_until_each_packet_is_taken() {
+    let stream = &streams()[0];
+    let packets = lengthened(stream, 24).unwrap();
+    let budget = packets.iter().map(Vec::len).max().unwrap();
+    for file in [
+        caf(&stream.cookie, &packets).unwrap(),
+        mp4(&stream.cookie, &packets, LAYOUTS[0]).unwrap(),
+    ] {
+        let mut media = Media::open(Shared::new(&file)).unwrap();
+        let mut decoder = Decoder::from_cookie(&stream.cookie).unwrap();
+        let plan = ScanPlan {
+            scanner: decoder.packet_scanner().unwrap(),
+            workers: 2,
+            packets_per_job: 2,
+        };
+        let reads = packets.len() as u64 + 1;
+        thread::scope(|scope| {
+            let mut ahead = ScanAhead::start(scope, plan, media.start(), reads).unwrap();
+            // Exercise the full buffer with ordinary packets, including one
+            // that takes the entire budget by itself.
+            assert_eq!(ahead.free_bytes, READ_AHEAD_BYTES);
+            ahead.free_bytes = budget;
+            let mut deferred = false;
+            for taken in 0..packets.len() {
+                ahead.fill(&mut media);
+                let loaded = (reads - ahead.reads) as usize;
+                let buffered: usize = packets[taken..loaded].iter().map(Vec::len).sum();
+                assert!(loaded > taken && buffered <= budget);
+                assert_eq!(ahead.free_bytes, budget - buffered);
+                if let Some(range) = ahead.pending {
+                    assert_eq!(ahead.read.packet(), loaded as u64 + 1);
+                    assert_eq!(range.bytes, packets[loaded].len());
+                    if range.bytes > ahead.free_bytes {
+                        deferred = true;
+                    } else {
+                        assert_eq!(ahead.jobs.len(), ahead.threads.len() * JOBS_PER_THREAD);
+                    }
+                }
+                let (cursor, packet) = ahead.next(&mut media).unwrap().unwrap();
+                assert_eq!(cursor.packet(), taken as u64 + 1);
+                decoder.advance_scanned(packet).unwrap();
+            }
+            assert!(deferred);
+            assert!(ahead.next(&mut media).unwrap().is_none());
+            assert_eq!(ahead.free_bytes, budget);
+        });
+    }
+}
+
+#[test]
+fn scan_ahead_waits_for_space_before_reading_the_next_payload() {
+    let stream = &streams()[0];
+    let source = Shared::new(&stream.file);
+    let reader = CafReader::new(source.clone()).unwrap();
+    let first = stream.packets[0].len();
+    let second = reader.summary().chunks[b"data"].offset + 4 + first as u64;
+    let mut media = Media::open(Fenced::new(source, second..second + 1)).unwrap();
+    let decoder = Decoder::from_cookie(&stream.cookie).unwrap();
+    let plan = ScanPlan {
+        scanner: decoder.packet_scanner().unwrap(),
+        workers: 2,
+        packets_per_job: 2,
+    };
+    thread::scope(|scope| {
+        let mut ahead = ScanAhead::start(scope, plan, media.start(), u64::MAX).unwrap();
+        let budget = first.max(stream.packets[1].len());
+        ahead.free_bytes = budget;
+        ahead.fill(&mut media);
+        assert_eq!(ahead.free_bytes, budget - first);
+        assert_eq!(ahead.pending.unwrap().bytes, stream.packets[1].len());
+        assert!(ahead.stop.is_none());
+        assert_eq!(ahead.next(&mut media).unwrap().unwrap().0.packet(), 1);
+        assert_eq!(ahead.next(&mut media).err().unwrap().packet_index, Some(1));
+    });
+}
+
+#[test]
 fn parallel_indexing_preserves_the_separate_end_of_table_read() {
     let stream = &streams()[0];
     for file in [

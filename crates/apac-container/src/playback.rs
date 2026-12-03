@@ -2,7 +2,7 @@
 //! that replay a bounded number of packets from decoder checkpoints, with
 //! an [`Indexer`] that builds the checkpoints on another thread. Indexing can
 //! scan discrete-channel packets on several threads.
-use crate::{Error, Media, PacketCursor, ReadError, Source};
+use crate::{Error, Media, PacketCursor, ReadError, Source, media::PacketRange};
 use apac_core::{Checkpoint, Decoder, PacketScanner, ScannedPacket};
 use std::{
     collections::VecDeque,
@@ -164,6 +164,8 @@ fn advance_packet<R: Source>(
 /// per thread.
 const JOB_PACKETS: usize = 16;
 const JOBS_PER_THREAD: usize = 2;
+// One shared payload budget, large enough to admit any single container packet.
+const READ_AHEAD_BYTES: usize = apac_core::MAX_PACKET_BUFFER;
 
 struct ScanPlan {
     scanner: PacketScanner,
@@ -209,19 +211,28 @@ struct ScanAhead<'scope> {
     turn: usize,
     /// Jobs handed out, oldest first: the thread and the cursor after each
     /// packet.
-    jobs: VecDeque<(usize, Vec<PacketCursor>)>,
+    jobs: VecDeque<(usize, Vec<BufferedCursor>)>,
     /// The scanned packets of the oldest job, with the cursor after each.
-    ready: VecDeque<(PacketCursor, ScannedPacket)>,
+    ready: VecDeque<(BufferedCursor, ScannedPacket)>,
     /// Packets per job: fewer when the budget is short, so that every
     /// thread gets some.
     job: usize,
-    /// Where the next read starts.
+    /// Where the next packet-table lookup starts.
     read: PacketCursor,
+    /// The entry already looked up when its payload could not yet fit.
+    pending: Option<PacketRange>,
+    /// Shared by queued jobs, workers and ready results. Credits return as
+    /// the calling thread takes each packet in order.
+    free_bytes: usize,
     /// Reads left in the caller's budget.
     reads: u64,
     /// The read that stopped reading ahead: `Ok` at the end of the packet
     /// table, or the source error.
     stop: Option<Result<(), Error>>,
+}
+struct BufferedCursor {
+    next: PacketCursor,
+    bytes: usize,
 }
 struct ScanThread<'scope> {
     jobs: mpsc::Sender<Vec<Vec<u8>>>,
@@ -269,30 +280,59 @@ impl<'scope> ScanAhead<'scope> {
             ready: VecDeque::new(),
             job: plan.packets_per_job,
             read,
+            pending: None,
+            free_bytes: READ_AHEAD_BYTES,
             reads,
             stop: None,
         })
     }
+    /// Read one payload when it fits. A deferred range retains only its
+    /// table entry and consumes no read from the caller's budget.
+    fn read_next<R: Source>(&mut self, media: &mut Media<R>) -> Option<Vec<u8>> {
+        let range = match self.pending.take() {
+            Some(range) => range,
+            None => match media.next_range(&mut self.read) {
+                Ok(Some(range)) => range,
+                end => {
+                    self.stop = Some(end.map(|_| ()));
+                    return None;
+                }
+            },
+        };
+        if range.bytes > self.free_bytes {
+            self.pending = Some(range);
+            return None;
+        }
+        let mut packet = Vec::new();
+        if let Err(error) = media.read_payload(range, &mut packet) {
+            self.stop = Some(Err(error));
+            return None;
+        }
+        self.free_bytes -= range.bytes;
+        self.reads -= 1;
+        Some(packet)
+    }
     /// Read packets and hand out jobs until every thread has its jobs
-    /// queued, the budget is spent or a read stops reading ahead.
+    /// queued, a budget is spent or a read stops reading ahead.
     fn fill<R: Source>(&mut self, media: &mut Media<R>) {
         while self.stop.is_none()
             && self.reads > 0
             && self.jobs.len() < self.threads.len() * JOBS_PER_THREAD
+            && self
+                .pending
+                .is_none_or(|range| range.bytes <= self.free_bytes)
         {
             let mut packets = Vec::with_capacity(self.job);
             let mut cursors = Vec::with_capacity(self.job);
-            while self.stop.is_none() && self.reads > 0 && packets.len() < self.job {
-                self.reads -= 1;
-                let mut packet = Vec::new();
-                match media.read_packet(&mut self.read, &mut packet) {
-                    Ok(Some(_)) => {
-                        packets.push(packet);
-                        cursors.push(self.read);
-                    }
-                    Ok(None) => self.stop = Some(Ok(())),
-                    Err(error) => self.stop = Some(Err(error)),
-                }
+            while self.reads > 0 && packets.len() < self.job {
+                let Some(packet) = self.read_next(media) else {
+                    break;
+                };
+                cursors.push(BufferedCursor {
+                    next: self.read,
+                    bytes: packet.len(),
+                });
+                packets.push(packet);
             }
             if packets.is_empty() {
                 break;
@@ -325,8 +365,9 @@ impl<'scope> ScanAhead<'scope> {
             };
             self.ready = cursors.into_iter().zip(scanned).collect();
         }
-        if let Some(packet) = self.ready.pop_front() {
-            return Ok(Some(packet));
+        if let Some((cursor, packet)) = self.ready.pop_front() {
+            self.free_bytes += cursor.bytes;
+            return Ok(Some((cursor.next, packet)));
         }
         match self.stop.take() {
             Some(Ok(())) => Ok(None),
@@ -639,7 +680,8 @@ impl<R: Source> Playback<R> {
     /// duration of the call. This thread reads the packets and advances the
     /// index over them in order, so the checkpoints, counts, result and any
     /// error equal those of `extend_index`; packets after a failing one may
-    /// have been read. Available parallelism and the remaining packets
+    /// have been read. The workers and queues share a 16 MiB budget for
+    /// packet payloads. Available parallelism and the remaining packets
     /// limit the worker count. This thread scans HOA and composite streams
     /// and handles calls with fewer than two usable workers.
     pub fn extend_index_parallel(

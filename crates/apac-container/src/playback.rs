@@ -1,9 +1,14 @@
 //! Seekable decoding for playback over a [`Media`] input: frame-exact seeks
 //! that replay a bounded number of packets from decoder checkpoints, with
 //! an [`Indexer`] that builds the checkpoints on another thread. Indexing can
-//! scan discrete-channel packets on several threads.
-use crate::{Error, Media, PacketCursor, ReadError, Source, media::PacketRange};
-use apac_core::{Checkpoint, Decoder, PacketScanner, ScannedPacket};
+//! scan discrete-channel packets on several threads, and a discrete-channel
+//! index can be saved and loaded again for the same input.
+use crate::{
+    Error, Media, PacketCursor, ReadError, Source,
+    media::PacketRange,
+    saved::{self, SavedIndex},
+};
+use apac_core::{Checkpoint, Decoder, PacketScanner, ScannedPacket, StreamKind};
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
@@ -71,17 +76,30 @@ impl SeekIndex {
     /// longer be due.
     fn push(&mut self, cursor: PacketCursor, checkpoint: Checkpoint) {
         if self.entries.len() == self.max {
-            let mut keep = false;
-            self.entries.retain(|_| {
-                keep = !keep;
-                keep
-            });
-            self.interval *= 2;
+            self.thin();
             if !self.due(cursor.packet()) {
                 return;
             }
         }
         self.entries.push((cursor, checkpoint));
+    }
+    /// Drop every other checkpoint and double the interval.
+    fn thin(&mut self) {
+        let mut keep = false;
+        self.entries.retain(|_| {
+            keep = !keep;
+            keep
+        });
+        self.interval *= 2;
+    }
+    /// Take the checkpoints of a loaded index, one every `interval` packets
+    /// from the first, thinned until they fit.
+    fn replace(&mut self, interval: u64, entries: Vec<(PacketCursor, Checkpoint)>) {
+        self.interval = interval;
+        self.entries = entries;
+        while self.entries.len() > self.max {
+            self.thin();
+        }
     }
     /// The last checkpoint at or before `packet`.
     fn before(&self, packet: u64) -> &(PacketCursor, Checkpoint) {
@@ -98,6 +116,16 @@ fn invalid(operation: &'static str, message: impl Into<String>) -> ReadError<Err
         operation,
         message: message.into(),
     }
+}
+
+const UNSAVED_KIND: &str = "saved indexes cover stereo, mono and multichannel streams only";
+const OTHER_INPUT: &str = "saved index belongs to another input";
+/// Whether the decoder's checkpoints can be saved.
+fn saves_checkpoints(decoder: &Decoder) -> bool {
+    matches!(
+        decoder.info().kind,
+        StreamKind::Stereo | StreamKind::Channels
+    )
 }
 
 /// Continue `scanner` from the checkpoint `last` when it has not reached it:
@@ -766,9 +794,11 @@ impl<R: Source> Playback<R> {
                 end: cursor.packet(),
                 entries: Vec::new(),
                 complete: false,
+                loaded: None,
             },
             complete: false,
             scanned_packets: 0,
+            digest: None,
         })
     }
     /// Add the checkpoints of a batch taken from one of this playback's
@@ -778,12 +808,27 @@ impl<R: Source> Playback<R> {
     /// complete. A batch of another playback, or one that leaves a gap
     /// because an earlier batch was not merged, is rejected and changes
     /// nothing.
+    ///
+    /// The batch that follows [`Indexer::load_index`] holds the saved index
+    /// and replaces this index, taking its interval (thinned to
+    /// `max_checkpoints`), unless this index is complete. Its checkpoints
+    /// equal those that scanning would keep, and the indexer continues from
+    /// its last one, so the batches it takes later merge as usual.
     pub fn merge_index(&mut self, batch: IndexBatch) -> Result<bool, ReadError<Error>> {
         if batch.playback != self.id {
             return Err(invalid(
                 "SQ access",
                 "index batch belongs to a different playback",
             ));
+        }
+        if let Some(interval) = batch.loaded {
+            if !self.complete {
+                self.index.replace(interval, batch.entries);
+                self.complete = batch.complete;
+                // `extend_index` resumes from the new last checkpoint.
+                self.scanner = None;
+            }
+            return Ok(self.complete);
         }
         let due = self.index.entries.len() as u64 * self.index.interval;
         if due < batch.start {
@@ -801,6 +846,61 @@ impl<R: Source> Playback<R> {
             self.complete = true;
         }
         Ok(self.complete)
+    }
+    /// This index as bytes to keep between runs: the checkpoints, the
+    /// interval and whether the index is complete, bound to `input` (the
+    /// digest of this playback's input from one of its indexers,
+    /// [`Indexer::input_digest`]) and to this build. Load them with
+    /// [`Indexer::load_index`] when the input is opened again. A partial
+    /// index can be saved too; equal indexes give equal bytes. Stereo, mono
+    /// and multichannel streams only: the state of HOA and composite
+    /// streams cannot be saved yet.
+    pub fn save_index(&self, input: &InputDigest) -> Result<Vec<u8>, ReadError<Error>> {
+        if input.playback != self.id {
+            return Err(saved::invalid(
+                "input digest belongs to a different playback",
+            ));
+        }
+        if !saves_checkpoints(&self.decoder) {
+            return Err(saved::invalid(UNSAVED_KIND));
+        }
+        let states = self
+            .decoder
+            .save_checkpoints(self.index.entries.iter().map(|(_, checkpoint)| checkpoint))
+            .ok_or_else(|| saved::invalid("the index state cannot be saved"))?;
+        let track = self.media.track();
+        let index = SavedIndex {
+            input_sha256: input.sha256,
+            input_bytes: track.file_bytes,
+            packet_count: track.packet_count,
+            interval: self.index.interval,
+            complete: self.complete,
+            checkpoints: u32::try_from(self.index.entries.len())
+                .map_err(|_| saved::invalid("too many checkpoints to save"))?,
+            states,
+        };
+        Ok(index.encode(saved::BUILD))
+    }
+}
+
+/// The SHA-256 of a [`Playback`]'s whole input, to which
+/// [`Playback::save_index`] binds a saved index, taken by
+/// [`Indexer::input_digest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDigest {
+    playback: u64,
+    sha256: [u8; 32],
+    bytes: u64,
+}
+impl InputDigest {
+    /// The SHA-256 of the input's bytes, for example to name a saved index
+    /// so that a renamed copy of the input finds it.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+    /// The input's length in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
@@ -855,6 +955,8 @@ pub struct Indexer<S> {
     batch: IndexBatch,
     complete: bool,
     scanned_packets: u64,
+    /// The input digest, once read.
+    digest: Option<InputDigest>,
 }
 impl<S: Source> Indexer<S> {
     /// Scan up to `max_packets` packets, collecting checkpoints. Returns
@@ -923,6 +1025,7 @@ impl<S: Source> Indexer<S> {
             end: self.batch.end,
             entries: Vec::new(),
             complete: self.complete,
+            loaded: None,
         };
         std::mem::replace(&mut self.batch, next)
     }
@@ -933,6 +1036,107 @@ impl<S: Source> Indexer<S> {
     /// Packets scanned so far.
     pub fn scanned_packets(&self) -> u64 {
         self.scanned_packets
+    }
+    /// The SHA-256 of the whole input, read through this indexer's handle
+    /// the first time and kept: what [`Playback::save_index`] binds a saved
+    /// index to. Rejected, keeping nothing, when the input's length or
+    /// revision changes from the opening to the end of the reading.
+    pub fn input_digest(&mut self) -> Result<InputDigest, ReadError<Error>> {
+        if let Some(digest) = &self.digest {
+            return Ok(digest.clone());
+        }
+        let sha256 = self.media.sha256().map_err(ReadError::Source)?;
+        let digest = InputDigest {
+            playback: self.playback,
+            sha256,
+            bytes: self.media.track().file_bytes,
+        };
+        self.digest = Some(digest.clone());
+        Ok(digest)
+    }
+    /// Continue from an index that [`Playback::save_index`] saved for this
+    /// input. The bytes are checked first: their integrity, their format,
+    /// that this build wrote them and, through [`Indexer::input_digest`],
+    /// which reads the whole input once, that the input is byte for byte
+    /// the one they were saved for. The packet table is then walked to the
+    /// last saved checkpoint, without reading audio, to place each one.
+    ///
+    /// When the saved index reaches past this indexer's position, or is
+    /// complete, the indexer continues from its last checkpoint with its
+    /// interval, and the next [`Indexer::take_batch`] holds the whole saved
+    /// index for [`Playback::merge_index`]; otherwise nothing changes and
+    /// the input is not read. Returns whether the indexer is complete. A
+    /// rejected index changes nothing. Stereo, mono and multichannel streams
+    /// only.
+    pub fn load_index(&mut self, saved: &[u8]) -> Result<bool, ReadError<Error>> {
+        if !saves_checkpoints(&self.decoder) {
+            return Err(saved::invalid(UNSAVED_KIND));
+        }
+        let index = SavedIndex::decode(saved, saved::BUILD)?;
+        let track = self.media.track();
+        if index.input_bytes != track.file_bytes || index.packet_count != track.packet_count {
+            return Err(saved::invalid(OTHER_INPUT));
+        }
+        let count = u64::from(index.checkpoints);
+        let last = count
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(index.interval))
+            .filter(|&last| index.interval > 0 && last <= track.packet_count)
+            .ok_or_else(|| saved::malformed("checkpoint positions"))?;
+        if self.complete || !(last > self.cursor.packet() || index.complete) {
+            return Ok(self.complete);
+        }
+        if self.input_digest()?.sha256 != index.input_sha256 {
+            return Err(saved::invalid(OTHER_INPUT));
+        }
+        let checkpoints = self
+            .decoder
+            .load_checkpoints(&index.states)
+            .map_err(|error| saved::invalid(error.message))?;
+        if checkpoints.len() as u64 != count {
+            return Err(saved::malformed("checkpoint count"));
+        }
+        let mut initial = self.decoder.clone();
+        initial.reset();
+        if self.decoder.save_checkpoints([&checkpoints[0]])
+            != self.decoder.save_checkpoints([&initial.checkpoint()])
+        {
+            return Err(saved::malformed("first checkpoint"));
+        }
+        let mut cursor = self.media.start();
+        let mut entries = Vec::with_capacity(checkpoints.len());
+        for checkpoint in checkpoints {
+            let packet = entries.len() as u64 * index.interval;
+            while cursor.packet() < packet {
+                self.media
+                    .next_range(&mut cursor)
+                    .map_err(ReadError::Source)?
+                    .ok_or_else(|| saved::malformed("checkpoint positions"))?;
+            }
+            entries.push((cursor, checkpoint));
+        }
+        let (cursor, checkpoint) = entries.last().expect("a saved checkpoint");
+        let mut decoder = self.decoder.clone();
+        decoder
+            .restore(checkpoint)
+            .map_err(|error| ReadError::Decode {
+                error,
+                packet_index: None,
+            })?;
+        self.decoder = decoder;
+        self.cursor = *cursor;
+        self.last_checkpoint = cursor.packet();
+        self.interval = index.interval;
+        self.complete = index.complete;
+        self.batch = IndexBatch {
+            playback: self.playback,
+            start: 0,
+            end: cursor.packet(),
+            entries,
+            complete: index.complete,
+            loaded: Some(index.interval),
+        };
+        Ok(self.complete)
     }
 }
 
@@ -947,6 +1151,9 @@ pub struct IndexBatch {
     entries: Vec<(PacketCursor, Checkpoint)>,
     /// The indexer reached the end of the packet table.
     complete: bool,
+    /// The interval of a saved index that [`Indexer::load_index`] loaded,
+    /// whose checkpoints, from the first packet on, replace the index.
+    loaded: Option<u64>,
 }
 impl IndexBatch {
     /// Checkpoints in the batch.
@@ -967,6 +1174,9 @@ impl IndexBatch {
     }
 }
 
+#[cfg(test)]
+#[path = "saved_tests.rs"]
+mod saved_tests;
 #[cfg(test)]
 #[path = "playback_tests.rs"]
 mod tests;

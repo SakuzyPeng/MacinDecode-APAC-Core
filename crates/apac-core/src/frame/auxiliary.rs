@@ -72,8 +72,8 @@ impl AuxiliaryConfiguration {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SceneGraphState {
-    positions: Vec<crate::config::passive::PositionSyntax>,
-    history_sha256: String,
+    pub(crate) positions: Vec<crate::config::passive::PositionSyntax>,
+    pub(crate) history_sha256: String,
 }
 /// An in-band scene graph update.
 #[derive(Debug, Clone)]

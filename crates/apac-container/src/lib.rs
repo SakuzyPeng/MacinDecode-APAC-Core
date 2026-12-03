@@ -16,7 +16,10 @@
 //! reads packets through saveable [`PacketCursor`]s, without integrity
 //! verification; [`Playback`] decodes it with frame-exact seeks whose cost
 //! is bounded by decoder checkpoints ([`apac_core::Checkpoint`]), which an
-//! [`Indexer`] can build on another thread.
+//! [`Indexer`] can build on another thread. For stereo, mono and
+//! multichannel streams, [`Playback::save_index`] keeps the index as bytes
+//! bound to the input's SHA-256 ([`InputDigest`]) and to the build, and
+//! [`Indexer::load_index`] loads it when the input is opened again.
 //!
 //! [`PcmWritePlan`] and [`PcmWriter`] stream decoded Float32 audio into WAV,
 //! RF64 or CAF over any `Write` sink without using a native codec.
@@ -36,6 +39,7 @@ mod pcm;
 mod playback;
 mod range;
 mod reader;
+mod saved;
 mod source;
 #[cfg(test)]
 mod test_source;
@@ -45,7 +49,7 @@ pub use caf::{CafDeclaredLayout, CafLayoutOverride, CafReader, CafSummary, Chunk
 pub use media::{Media, PacketCursor};
 pub use mp4::{BoxRange, Brands, Mp4Reader, Mp4Summary};
 pub use pcm::{PcmFormat, PcmSpec, PcmWritePlan, PcmWriteResult, PcmWriter};
-pub use playback::{IndexBatch, Indexer, Playback, PlaybackOptions, PlaybackStats};
+pub use playback::{IndexBatch, Indexer, InputDigest, Playback, PlaybackOptions, PlaybackStats};
 pub use range::Range;
 pub use reader::{Access, ReadError, Reader, Stats, Timings};
 pub use source::PacketSource;

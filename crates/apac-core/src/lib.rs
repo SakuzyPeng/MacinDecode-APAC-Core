@@ -13,7 +13,9 @@
 //!   state-independent part of it on any thread and
 //!   [`Decoder::advance_scanned`] finishes it in packet order;
 //!   [`Decoder::checkpoint`] and [`Decoder::restore`] save and
-//!   return to the state between packets for seeking; [`Decoder::parse`] and
+//!   return to the state between packets for seeking, and
+//!   [`Decoder::save_checkpoints`] and [`Decoder::load_checkpoints`] keep
+//!   discrete-channel checkpoints as bytes between runs; [`Decoder::parse`] and
 //!   [`Decoder::synthesize`] split [`Decoder::decode`] into its two stages.
 //!   A failed call changes nothing.
 //! - **Inspection** ([`inspect`]): the report layer. Packet and frame

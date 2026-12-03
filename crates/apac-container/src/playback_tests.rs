@@ -929,6 +929,344 @@ fn an_indexer_stops_at_a_failing_packet_and_keeps_the_checkpoints_before_it() {
     );
 }
 
+/// Thread counts for the parallel scans.
+const THREADS: [usize; 3] = [2, 3, 4];
+fn threads(count: usize) -> NonZeroUsize {
+    NonZeroUsize::new(count).unwrap()
+}
+/// The thread counts and budgets to compare for `input`. HOA and composite
+/// streams are scanned on the calling thread whatever the count, so one
+/// count and one budget cover them. For the others, budgets of 2 give each
+/// thread one packet and 7 leaves a remainder.
+fn thread_counts(input: &Input) -> (&'static [usize], &'static [u64]) {
+    let discrete = matches!(input.kind, StreamKind::Stereo | StreamKind::Channels);
+    let scanner = open(input, PlaybackOptions::default())
+        .decoder()
+        .packet_scanner();
+    assert_eq!(scanner.is_some(), discrete, "{}", input.name);
+    if discrete {
+        (&THREADS, &[u64::MAX, 7, 2])
+    } else {
+        (&THREADS[2..], &[u64::MAX])
+    }
+}
+/// Everything indexing changes: the checkpoints, where the next scan
+/// continues and in which state, and the counts.
+fn index_state<R: Source>(playback: &Playback<R>) -> String {
+    format!(
+        "{:?} {} {:?} {:?} {}",
+        playback.index.entries,
+        playback.index.interval,
+        playback
+            .scanner
+            .as_ref()
+            .map(|(decoder, cursor)| (cursor, decoder.checkpoint())),
+        playback.stats,
+        playback.complete
+    )
+}
+
+#[test]
+fn scanned_packets_advance_like_advance_over_every_fixture_stream() {
+    let mut discrete = 0;
+    for stream in streams() {
+        let mut reference = Decoder::from_cookie(&stream.cookie).unwrap();
+        let Some(mut scanner) = reference.packet_scanner() else {
+            assert!(matches!(
+                stream.kind,
+                StreamKind::Hoa | StreamKind::Composite
+            ));
+            continue;
+        };
+        discrete += 1;
+        let mut decoder = reference.clone();
+        for packet in &stream.packets {
+            assert_eq!(
+                decoder.advance_scanned(scanner.scan(packet.clone())),
+                reference.advance(packet),
+                "{}",
+                stream.name
+            );
+            assert_eq!(
+                format!("{:?}", decoder.checkpoint()),
+                format!("{:?}", reference.checkpoint())
+            );
+        }
+    }
+    assert!(discrete > 0);
+}
+
+#[test]
+fn parallel_indexing_builds_the_index_extend_index_builds() {
+    let inputs = inputs(40);
+    for options in [
+        PlaybackOptions {
+            checkpoint_interval: 4,
+            max_checkpoints: 1024,
+        },
+        PlaybackOptions {
+            checkpoint_interval: 1,
+            max_checkpoints: 4,
+        },
+    ] {
+        for input in &inputs {
+            let (counts, steps) = thread_counts(input);
+            for &step in steps {
+                for &count in counts {
+                    let name = format!("{} {options:?} step {step} threads {count}", input.name);
+                    let mut expected = open(input, options);
+                    let mut playback = open(input, options);
+                    // Playback keeps checkpoints of its own between calls.
+                    assert_eq!(take(&mut expected, 3000), input.slice(0, 3000));
+                    assert_eq!(take(&mut playback, 3000), input.slice(0, 3000));
+                    let mut calls = 0;
+                    loop {
+                        let done = expected.extend_index(step).unwrap();
+                        assert_eq!(
+                            playback
+                                .extend_index_parallel(step, threads(count))
+                                .unwrap(),
+                            done,
+                            "{name}"
+                        );
+                        assert_eq!(index_state(&playback), index_state(&expected), "{name}");
+                        if done {
+                            break;
+                        }
+                        calls += 1;
+                        assert!(calls < 100, "{name}");
+                    }
+                    assert!(playback.extend_index_parallel(9, threads(count)).unwrap());
+                    assert_eq!(index_state(&playback), index_state(&expected), "{name}");
+                    assert_eq!(playback.indexed_frames(), expected.indexed_frames());
+                }
+            }
+        }
+    }
+    // Seeks over an index built in parallel reproduce the reader.
+    for input in &inputs {
+        let mut playback = open(input, PlaybackOptions::default());
+        assert!(
+            playback
+                .extend_index_parallel(u64::MAX, threads(3))
+                .unwrap()
+        );
+        assert_bounded_seeks(&mut playback, input, &input.name);
+    }
+}
+
+/// A CAF of the first stream lengthened to 40 packets, with packet 27
+/// unreadable as audio, and the PCM of the intact file.
+fn failing_input() -> (Vec<u8>, Vec<u32>, usize) {
+    let stream = &streams()[0];
+    let mut packets = lengthened(stream, 40).unwrap();
+    let good = caf(&stream.cookie, &packets).unwrap();
+    let reference = reference(CafReader::new(Shared::new(&good)).unwrap());
+    let channels = Decoder::from_cookie(&stream.cookie)
+        .unwrap()
+        .info()
+        .channel_count as usize;
+    packets[27] = vec![0xff];
+    (caf(&stream.cookie, &packets).unwrap(), reference, channels)
+}
+
+#[test]
+fn parallel_indexing_stops_at_a_failing_packet_as_extend_index_does() {
+    let (file, reference, channels) = failing_input();
+    let options = PlaybackOptions {
+        checkpoint_interval: 2,
+        max_checkpoints: 8,
+    };
+    for count in THREADS {
+        for step in [u64::MAX, 4] {
+            let open =
+                || Playback::open_with(Media::open(Shared::new(&file)).unwrap(), options).unwrap();
+            let (mut expected, mut playback) = (open(), open());
+            let error = loop {
+                let result = expected.extend_index(step);
+                assert_eq!(playback.extend_index_parallel(step, threads(count)), result);
+                assert_eq!(index_state(&playback), index_state(&expected));
+                match result {
+                    Ok(done) => assert!(!done),
+                    Err(error) => break error,
+                }
+            };
+            assert!(
+                matches!(
+                    error,
+                    ReadError::Decode {
+                        packet_index: Some(27),
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            // A retry fails the same way; earlier positions stay reachable.
+            for _ in 0..2 {
+                assert_eq!(
+                    playback.extend_index_parallel(step, threads(count)),
+                    Err(error.clone())
+                );
+                assert_eq!(expected.extend_index(step), Err(error.clone()));
+                assert_eq!(index_state(&playback), index_state(&expected));
+            }
+            playback.seek(20000).unwrap();
+            assert_eq!(
+                take(&mut playback, 4000),
+                reference[20000 * channels..24000 * channels]
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_indexing_reports_source_errors_as_extend_index_does() {
+    let stream = &streams()[0];
+    let packets = lengthened(stream, 40).unwrap();
+    let file = caf(&stream.cookie, &packets).unwrap();
+    let reader = CafReader::new(Shared::new(&file)).unwrap();
+    let offset = reader.summary().chunks[b"data"].offset
+        + 4
+        + packets[..30].iter().map(|p| p.len() as u64).sum::<u64>();
+    let options = PlaybackOptions {
+        checkpoint_interval: 3,
+        max_checkpoints: 64,
+    };
+    for count in THREADS {
+        for step in [u64::MAX, 6] {
+            let sources = [Shared::new(&file), Shared::new(&file)];
+            let open = |source: &Shared| {
+                Playback::open_with(Media::open(source.clone()).unwrap(), options).unwrap()
+            };
+            let (mut expected, mut playback) = (open(&sources[0]), open(&sources[1]));
+            for source in &sources {
+                source.truncate(offset);
+            }
+            let error = loop {
+                let result = expected.extend_index(step);
+                assert_eq!(playback.extend_index_parallel(step, threads(count)), result);
+                assert_eq!(index_state(&playback), index_state(&expected));
+                match result {
+                    Ok(done) => assert!(!done),
+                    Err(error) => break error,
+                }
+            };
+            assert!(
+                matches!(
+                    error,
+                    ReadError::Source(Error {
+                        packet_index: Some(30),
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+            // The source recovers and indexing continues where it stopped.
+            for source in &sources {
+                source.replace(file.clone());
+            }
+            loop {
+                let done = expected.extend_index(step).unwrap();
+                assert_eq!(
+                    playback
+                        .extend_index_parallel(step, threads(count))
+                        .unwrap(),
+                    done
+                );
+                assert_eq!(index_state(&playback), index_state(&expected));
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// An indexer's batches, as text: the packets, the checkpoints and whether
+/// the end was reached.
+fn batch_state(batch: &IndexBatch) -> String {
+    format!(
+        "{:?} {:?} {}",
+        batch.packets(),
+        batch.entries,
+        batch.is_complete()
+    )
+}
+
+#[test]
+fn a_parallel_indexer_collects_the_batches_run_collects() {
+    let options = PlaybackOptions {
+        checkpoint_interval: 2,
+        max_checkpoints: 8,
+    };
+    for input in inputs(40) {
+        let (counts, steps) = thread_counts(&input);
+        for &count in counts {
+            for &step in steps {
+                let name = format!("{} threads {count} step {step}", input.name);
+                let mut expected = open(&input, options);
+                let mut playback = open(&input, options);
+                let mut sequential = expected.indexer(Shared::new(&input.file)).unwrap();
+                let mut parallel = playback.indexer(Shared::new(&input.file)).unwrap();
+                loop {
+                    let done = sequential.run(step).unwrap();
+                    assert_eq!(parallel.run_parallel(step, threads(count)).unwrap(), done);
+                    assert_eq!(parallel.scanned_packets(), sequential.scanned_packets());
+                    let (a, b) = (parallel.take_batch(), sequential.take_batch());
+                    assert_eq!(batch_state(&a), batch_state(&b), "{name}");
+                    assert_eq!(playback.merge_index(a).unwrap(), done);
+                    assert_eq!(expected.merge_index(b).unwrap(), done);
+                    if done {
+                        break;
+                    }
+                }
+                assert!(parallel.is_complete() && playback.index_complete());
+                assert_eq!(index_state(&playback), index_state(&expected), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_parallel_indexer_stops_at_failing_packets_and_resumes() {
+    let (file, reference, channels) = failing_input();
+    let options = PlaybackOptions {
+        checkpoint_interval: 2,
+        max_checkpoints: 64,
+    };
+    for count in THREADS {
+        let source = Shared::new(&file);
+        let mut playback =
+            Playback::open_with(Media::open(source.clone()).unwrap(), options).unwrap();
+        let mut sequential = playback.indexer(source.clone()).unwrap();
+        let mut parallel = playback.indexer(source).unwrap();
+        for _ in 0..2 {
+            let error = sequential.run(u64::MAX).unwrap_err();
+            assert_eq!(
+                parallel.run_parallel(u64::MAX, threads(count)).unwrap_err(),
+                error
+            );
+            assert!(matches!(
+                error,
+                ReadError::Decode {
+                    packet_index: Some(27),
+                    ..
+                }
+            ));
+            assert_eq!(parallel.scanned_packets(), 27);
+        }
+        let batch = parallel.take_batch();
+        assert_eq!(batch_state(&batch), batch_state(&sequential.take_batch()));
+        assert_eq!((batch.len(), batch.packets()), (13, 0..27));
+        playback.merge_index(batch).unwrap();
+        playback.seek(20000).unwrap();
+        assert_eq!(
+            take(&mut playback, 4000),
+            reference[20000 * channels..24000 * channels]
+        );
+    }
+}
+
 /// Benchmark inputs for `examples/realtime.rs`: every fixture stream
 /// lengthened to `APAC_BENCH_PACKETS` packets (default 3000, about 64 s at
 /// 48 kHz), written as CAF and MP4 into the new directory `APAC_BENCH_DIR`.

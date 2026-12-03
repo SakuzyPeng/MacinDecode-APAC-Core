@@ -6,19 +6,23 @@
 //! cargo run -p apac-container --example playback -- input.m4a output.f32
 //! cargo run -p apac-container --example playback -- input.caf output.f32 --index --start 480000 --frames 8192
 //! cargo run -p apac-container --example playback -- input.m4a output.f32 --background
+//! cargo run -p apac-container --example playback -- input.caf output.f32 --index --index-threads 8
 //! ```
 //!
 //! `--start` and `--frames` select valid-audio frames (priming excluded);
 //! `--index` builds the whole seek index before seeking; `--background`
 //! builds it on a second thread with an `Indexer` while decoding, merging
-//! its batches between reads. The output file must
-//! not exist yet. The PCM equals what `mapac decode-sq` and the
+//! its batches between reads. `--index-threads N` lets either scan stereo,
+//! mono and multichannel streams on N threads (`extend_index_parallel`,
+//! `run_parallel`); the index and the output stay the same. The output file
+//! must not exist yet. The PCM equals what `mapac decode-sq` and the
 //! `decode_file` example write for the same range. Timings and counts go to
 //! stderr.
 use apac_container::{Error, IndexBatch, Media, Playback, ReadError};
 use std::{
     fs::File,
     io::{BufWriter, Write},
+    num::NonZeroUsize,
     process::ExitCode,
     sync::mpsc,
     thread,
@@ -30,13 +34,14 @@ struct Options {
     output: String,
     index: bool,
     background: bool,
+    index_threads: NonZeroUsize,
     start: u64,
     frames: Option<u64>,
 }
 
 fn options() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--index] [--background] [--start N] [--frames N]";
+    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--index] [--background] [--index-threads N] [--start N] [--frames N]";
     let input = args.next().ok_or(usage)?;
     let output = args.next().ok_or(usage)?;
     let mut options = Options {
@@ -44,12 +49,13 @@ fn options() -> Result<Options, String> {
         output,
         index: false,
         background: false,
+        index_threads: NonZeroUsize::MIN,
         start: 0,
         frames: None,
     };
     while let Some(arg) = args.next() {
-        let mut number = || -> Result<u64, String> {
-            let value = args.next().ok_or(usage)?;
+        let mut value = || args.next().ok_or(usage);
+        let frames = |value: String| -> Result<u64, String> {
             value
                 .parse()
                 .map_err(|_| format!("{arg}: not a frame count: {value}"))
@@ -57,8 +63,14 @@ fn options() -> Result<Options, String> {
         match arg.as_str() {
             "--index" => options.index = true,
             "--background" => options.background = true,
-            "--start" => options.start = number()?,
-            "--frames" => options.frames = Some(number()?),
+            "--index-threads" => {
+                let value = value()?;
+                options.index_threads = value
+                    .parse()
+                    .map_err(|_| format!("{arg}: not a positive thread count: {value}"))?;
+            }
+            "--start" => options.start = frames(value()?)?,
+            "--frames" => options.frames = Some(frames(value()?)?),
             _ => return Err(usage.into()),
         }
     }
@@ -83,7 +95,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     );
     if options.index {
         let timer = Instant::now();
-        playback.extend_index(u64::MAX)?;
+        playback.extend_index_parallel(u64::MAX, options.index_threads)?;
         eprintln!(
             "indexed {} packets in {:.1} ms: {} checkpoints every {} packets",
             playback.stats().indexed_packets,
@@ -98,10 +110,11 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     if options.background {
         let mut indexer = playback.indexer(File::open(&options.input).map_err(source)?)?;
         let (batches, received) = mpsc::channel::<IndexBatch>();
+        let threads = options.index_threads;
         let timer = Instant::now();
         let worker = thread::spawn(move || {
             loop {
-                let result = indexer.run(256);
+                let result = indexer.run_parallel(256, threads);
                 if batches.send(indexer.take_batch()).is_err() || !matches!(result, Ok(false)) {
                     return result.map(|_| (indexer.scanned_packets(), timer.elapsed()));
                 }

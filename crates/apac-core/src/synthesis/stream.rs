@@ -1,4 +1,9 @@
 //! Atomic multi-component synthesis using the unchanged per-output transforms.
+// `Decoder::packet_scanner` and `Decoder::advance_scanned` live beside the
+// decoder in synthesis/scan.rs. The decoder's own source is a pinned
+// zero-equivalence consumer, so their module is declared here instead.
+#[path = "scan.rs"]
+mod scan;
 use super::{ChannelState, FrameInfo};
 use crate::frame::ParseMode;
 use crate::prelude::*;

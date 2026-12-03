@@ -1,9 +1,18 @@
 //! Seekable decoding for playback over a [`Media`] input: frame-exact seeks
 //! that replay a bounded number of packets from decoder checkpoints, with
-//! an [`Indexer`] that builds the checkpoints on another thread.
+//! an [`Indexer`] that builds the checkpoints on another thread. Indexing can
+//! scan discrete-channel packets on several threads.
 use crate::{Error, Media, PacketCursor, ReadError, Source};
-use apac_core::{Checkpoint, Decoder};
-use std::sync::atomic::{AtomicU64, Ordering};
+use apac_core::{Checkpoint, Decoder, PacketScanner, ScannedPacket};
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 /// Identifies a [`Playback`] so that [`IndexBatch`]es of its indexers are
 /// not merged into another.
@@ -91,6 +100,229 @@ fn invalid(operation: &'static str, message: impl Into<String>) -> ReadError<Err
     }
 }
 
+/// Continue `scanner` from the checkpoint `last` when it has not reached it:
+/// at first a clone of `decoder`, restored there.
+fn resume_scanner(
+    scanner: &mut Option<(Decoder, PacketCursor)>,
+    decoder: &Decoder,
+    (cursor, checkpoint): &(PacketCursor, Checkpoint),
+) -> Result<(), ReadError<Error>> {
+    if scanner
+        .as_ref()
+        .is_none_or(|(_, at)| at.packet() < cursor.packet())
+    {
+        let mut resumed = match scanner.take() {
+            Some((decoder, _)) => decoder,
+            None => decoder.clone(),
+        };
+        resumed
+            .restore(checkpoint)
+            .map_err(|error| ReadError::Decode {
+                error,
+                packet_index: None,
+            })?;
+        *scanner = Some((resumed, *cursor));
+    }
+    Ok(())
+}
+
+/// Read the packet at `cursor` and advance `decoder` over it without
+/// synthesis, or take the packet from `ahead`, which read and scanned it
+/// already. Returns the cursor after the packet, or `None` at the end of the
+/// packet table. An error names the packet; the decoder has not moved.
+fn advance_packet<R: Source>(
+    media: &mut Media<R>,
+    decoder: &mut Decoder,
+    cursor: PacketCursor,
+    packet: &mut Vec<u8>,
+    ahead: Option<&mut ScanAhead<'_>>,
+) -> Result<Option<PacketCursor>, ReadError<Error>> {
+    let failed = |error| ReadError::Decode {
+        error,
+        packet_index: Some(cursor.packet()),
+    };
+    let Some(ahead) = ahead else {
+        let mut next = cursor;
+        if media
+            .read_packet(&mut next, packet)
+            .map_err(ReadError::Source)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        decoder.advance(packet).map_err(failed)?;
+        return Ok(Some(next));
+    };
+    let Some((next, scanned)) = ahead.next(media).map_err(ReadError::Source)? else {
+        return Ok(None);
+    };
+    decoder.advance_scanned(scanned).map_err(failed)?;
+    Ok(Some(next))
+}
+
+/// The most packets in one job of a scanning thread, and the jobs queued
+/// per thread.
+const JOB_PACKETS: u64 = 16;
+const JOBS_PER_THREAD: usize = 2;
+
+/// Scans packets on scoped threads ahead of a decoder that advances over
+/// them in order, for [`Playback::extend_index_parallel`] and
+/// [`Indexer::run_parallel`].
+///
+/// The calling thread reads the packets in table order and hands them out a
+/// job at a time; each thread runs [`PacketScanner::scan`].
+/// [`ScanAhead::next`] returns the scanned packets in table order, then the
+/// read that stopped reading ahead.
+struct ScanAhead<'scope> {
+    threads: Vec<ScanThread<'scope>>,
+    /// The thread that gets the next job.
+    turn: usize,
+    /// Jobs handed out, oldest first: the thread and the cursor after each
+    /// packet.
+    jobs: VecDeque<(usize, Vec<PacketCursor>)>,
+    /// The scanned packets of the oldest job, with the cursor after each.
+    ready: VecDeque<(PacketCursor, ScannedPacket)>,
+    /// Packets per job: fewer when the budget is short, so that every
+    /// thread gets some.
+    job: usize,
+    /// Where the next read starts.
+    read: PacketCursor,
+    /// Reads left in the caller's budget.
+    reads: u64,
+    /// The read that stopped reading ahead: `Ok` at the end of the packet
+    /// table, or the source error.
+    stop: Option<Result<(), Error>>,
+}
+struct ScanThread<'scope> {
+    jobs: mpsc::Sender<Vec<Vec<u8>>>,
+    results: mpsc::Receiver<Vec<ScannedPacket>>,
+    handle: thread::ScopedJoinHandle<'scope, ()>,
+}
+impl<'scope> ScanAhead<'scope> {
+    /// Start up to `threads` threads in `scope` scanning with clones of
+    /// `scanner`, for at most `reads` reads from `read` on. `None` when
+    /// fewer than two threads would have work or could start.
+    fn start(
+        scope: &'scope thread::Scope<'scope, '_>,
+        scanner: &PacketScanner,
+        threads: NonZeroUsize,
+        read: PacketCursor,
+        reads: u64,
+    ) -> Option<Self> {
+        let queued = threads.get().saturating_mul(JOBS_PER_THREAD) as u64;
+        let job = (reads / queued).clamp(1, JOB_PACKETS);
+        let jobs = usize::try_from(reads.div_ceil(job)).unwrap_or(usize::MAX);
+        let wanted = threads.get().min(jobs);
+        if wanted < 2 {
+            return None;
+        }
+        let mut started = Vec::with_capacity(wanted);
+        for _ in 0..wanted {
+            let (jobs, queue) = mpsc::channel::<Vec<Vec<u8>>>();
+            let (done, results) = mpsc::channel();
+            let mut scanner = scanner.clone();
+            let spawned = thread::Builder::new()
+                .name("apac-index".into())
+                .spawn_scoped(scope, move || {
+                    for job in queue {
+                        let scanned: Vec<_> =
+                            job.into_iter().map(|packet| scanner.scan(packet)).collect();
+                        if done.send(scanned).is_err() {
+                            break;
+                        }
+                    }
+                });
+            match spawned {
+                Ok(handle) => started.push(ScanThread {
+                    jobs,
+                    results,
+                    handle,
+                }),
+                Err(_) => break,
+            }
+        }
+        (started.len() > 1).then(|| Self {
+            threads: started,
+            turn: 0,
+            jobs: VecDeque::new(),
+            ready: VecDeque::new(),
+            job: job as usize,
+            read,
+            reads,
+            stop: None,
+        })
+    }
+    /// Read packets and hand out jobs until every thread has its jobs
+    /// queued, the budget is spent or a read stops reading ahead.
+    fn fill<R: Source>(&mut self, media: &mut Media<R>) {
+        while self.stop.is_none()
+            && self.reads > 0
+            && self.jobs.len() < self.threads.len() * JOBS_PER_THREAD
+        {
+            let mut packets = Vec::with_capacity(self.job);
+            let mut cursors = Vec::with_capacity(self.job);
+            while self.stop.is_none() && self.reads > 0 && packets.len() < self.job {
+                self.reads -= 1;
+                let mut packet = Vec::new();
+                match media.read_packet(&mut self.read, &mut packet) {
+                    Ok(Some(_)) => {
+                        packets.push(packet);
+                        cursors.push(self.read);
+                    }
+                    Ok(None) => self.stop = Some(Ok(())),
+                    Err(error) => self.stop = Some(Err(error)),
+                }
+            }
+            if packets.is_empty() {
+                break;
+            }
+            let turn = self.turn;
+            self.turn = (turn + 1) % self.threads.len();
+            if self.threads[turn].jobs.send(packets).is_err() {
+                self.failed(turn);
+            }
+            self.jobs.push_back((turn, cursors));
+        }
+    }
+    /// The next packet in table order, scanned, with the cursor after it;
+    /// after the last packet read, `None` at the end of the packet table or
+    /// the source error that stopped reading. Call it at most once per read
+    /// in the budget.
+    fn next<R: Source>(
+        &mut self,
+        media: &mut Media<R>,
+    ) -> Result<Option<(PacketCursor, ScannedPacket)>, Error> {
+        self.fill(media);
+        if self.ready.is_empty()
+            && let Some((turn, cursors)) = self.jobs.pop_front()
+        {
+            // Queue another job first, so that no thread waits for one.
+            self.fill(media);
+            let scanned = match self.threads[turn].results.recv() {
+                Ok(scanned) => scanned,
+                Err(_) => self.failed(turn),
+            };
+            self.ready = cursors.into_iter().zip(scanned).collect();
+        }
+        if let Some(packet) = self.ready.pop_front() {
+            return Ok(Some(packet));
+        }
+        match self.stop.take() {
+            Some(Ok(())) => Ok(None),
+            Some(Err(error)) => Err(error),
+            None => unreachable!("every call has a read"),
+        }
+    }
+    /// A scanning thread ended early, which only a panic does: continue that
+    /// panic here.
+    fn failed(&mut self, turn: usize) -> ! {
+        match self.threads.swap_remove(turn).handle.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("scanning threads run until their jobs end"),
+        }
+    }
+}
+
 /// Decodes a [`Media`] input into interleaved `f32` PCM with frame-exact,
 /// bounded-cost seeking, for players.
 ///
@@ -109,7 +341,9 @@ fn invalid(operation: &'static str, message: impl Into<String>) -> ReadError<Err
 ///
 /// To index while playing, scan on another thread with an [`Indexer`]
 /// ([`Playback::indexer`]) and merge its batches with
-/// [`Playback::merge_index`].
+/// [`Playback::merge_index`]. [`Playback::extend_index_parallel`] and
+/// [`Indexer::run_parallel`] scan stereo, mono and multichannel streams on
+/// several threads during the call, with the same result.
 ///
 /// A packet that fails to decode stops reading where it is: the error names
 /// the packet, the position does not move and a retry fails the same way.
@@ -377,49 +611,57 @@ impl<R: Source> Playback<R> {
     /// with small budgets when the decoding thread is idle. An error names
     /// the packet that failed; the index stays where it is.
     pub fn extend_index(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
+        self.extend(max_packets, None)
+    }
+    /// [`Playback::extend_index`] with up to `threads` threads scanning
+    /// stereo, mono and multichannel packets ahead of the index, for the
+    /// duration of the call. This thread reads the packets and advances the
+    /// index over them in order, so the checkpoints, counts, result and any
+    /// error equal those of `extend_index`; packets after a failing one may
+    /// have been read. HOA and composite streams, budgets too short to share
+    /// and a `threads` of 1 are scanned on this thread alone, as when no
+    /// thread can start.
+    pub fn extend_index_parallel(
+        &mut self,
+        max_packets: u64,
+        threads: NonZeroUsize,
+    ) -> Result<bool, ReadError<Error>> {
+        let scanner = match self.decoder.packet_scanner() {
+            Some(scanner) if threads.get() > 1 && max_packets > 0 && !self.complete => scanner,
+            _ => return self.extend(max_packets, None),
+        };
+        resume_scanner(&mut self.scanner, &self.decoder, self.index.last())?;
+        let start = self.scanner.as_ref().expect("scanner").1;
+        thread::scope(|scope| {
+            let mut ahead = ScanAhead::start(scope, &scanner, threads, start, max_packets);
+            self.extend(max_packets, ahead.as_mut())
+        })
+    }
+    fn extend(
+        &mut self,
+        max_packets: u64,
+        mut ahead: Option<&mut ScanAhead<'_>>,
+    ) -> Result<bool, ReadError<Error>> {
         for _ in 0..max_packets {
             if self.complete {
                 break;
             }
-            let last = self.index.last();
-            if self
-                .scanner
-                .as_ref()
-                .is_none_or(|(_, cursor)| cursor.packet() < last.0.packet())
-            {
-                let mut decoder = match self.scanner.take() {
-                    Some((decoder, _)) => decoder,
-                    None => self.decoder.clone(),
-                };
-                decoder
-                    .restore(&last.1)
-                    .map_err(|error| ReadError::Decode {
-                        error,
-                        packet_index: None,
-                    })?;
-                self.scanner = Some((decoder, last.0));
-            }
+            resume_scanner(&mut self.scanner, &self.decoder, self.index.last())?;
             let (decoder, cursor) = self.scanner.as_mut().expect("scanner");
-            let index = cursor.packet();
-            if self.index.due(index) {
+            if self.index.due(cursor.packet()) {
                 self.index.push(*cursor, decoder.checkpoint());
             }
-            let mut next = *cursor;
-            if self
-                .media
-                .read_packet(&mut next, &mut self.packet)
-                .map_err(ReadError::Source)?
-                .is_none()
-            {
+            let next = advance_packet(
+                &mut self.media,
+                decoder,
+                *cursor,
+                &mut self.packet,
+                ahead.as_deref_mut(),
+            )?;
+            let Some(next) = next else {
                 self.complete = true;
                 break;
-            }
-            decoder
-                .advance(&self.packet)
-                .map_err(|error| ReadError::Decode {
-                    error,
-                    packet_index: Some(index),
-                })?;
+            };
             *cursor = next;
             self.stats.indexed_packets += 1;
         }
@@ -536,7 +778,8 @@ impl<R: Source> Playback<R> {
 ///
 /// A packet that fails stops the indexer there, as in
 /// [`Playback::extend_index`]: the error names the packet and the
-/// checkpoints before it can still be taken.
+/// checkpoints before it can still be taken. [`Indexer::run_parallel`] scans
+/// stereo, mono and multichannel packets on several threads.
 pub struct Indexer<S> {
     playback: u64,
     media: Media<S>,
@@ -556,6 +799,31 @@ impl<S: Source> Indexer<S> {
     /// whether the end of the packet table was reached, so that every packet
     /// was scanned and the end of the table checked.
     pub fn run(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
+        self.run_with(max_packets, None)
+    }
+    /// [`Indexer::run`] with up to `threads` threads scanning stereo, mono
+    /// and multichannel packets ahead, for the duration of the call, as
+    /// [`Playback::extend_index_parallel`] does: the batch, counts, result and
+    /// any error equal those of `run`.
+    pub fn run_parallel(
+        &mut self,
+        max_packets: u64,
+        threads: NonZeroUsize,
+    ) -> Result<bool, ReadError<Error>> {
+        let scanner = match self.decoder.packet_scanner() {
+            Some(scanner) if threads.get() > 1 && max_packets > 0 && !self.complete => scanner,
+            _ => return self.run_with(max_packets, None),
+        };
+        thread::scope(|scope| {
+            let mut ahead = ScanAhead::start(scope, &scanner, threads, self.cursor, max_packets);
+            self.run_with(max_packets, ahead.as_mut())
+        })
+    }
+    fn run_with(
+        &mut self,
+        max_packets: u64,
+        mut ahead: Option<&mut ScanAhead<'_>>,
+    ) -> Result<bool, ReadError<Error>> {
         for _ in 0..max_packets {
             if self.complete {
                 break;
@@ -567,23 +835,18 @@ impl<S: Source> Indexer<S> {
                     .push((self.cursor, self.decoder.checkpoint()));
                 self.last_checkpoint = index;
             }
-            let mut next = self.cursor;
-            if self
-                .media
-                .read_packet(&mut next, &mut self.packet)
-                .map_err(ReadError::Source)?
-                .is_none()
-            {
+            let next = advance_packet(
+                &mut self.media,
+                &mut self.decoder,
+                self.cursor,
+                &mut self.packet,
+                ahead.as_deref_mut(),
+            )?;
+            let Some(next) = next else {
                 self.complete = true;
                 self.batch.complete = true;
                 break;
-            }
-            self.decoder
-                .advance(&self.packet)
-                .map_err(|error| ReadError::Decode {
-                    error,
-                    packet_index: Some(index),
-                })?;
+            };
             self.cursor = next;
             self.batch.end = next.packet();
             self.scanned_packets += 1;

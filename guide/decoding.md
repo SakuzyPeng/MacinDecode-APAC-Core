@@ -209,7 +209,8 @@ while let n @ 1.. = playback.read(&mut pcm)? { /* pcm[..n × 声道数] 为交�
 - **检查点**：`Decoder::checkpoint` 保存两包之间的解析状态，即 DRC 历史以及 HOA 和组件状态，不含 overlap 和配置。`Decoder::restore` 只接受该解码器及其克隆的检查点，恢复后等于一个新解码器 `advance` 到同一位置。`Playback` 每隔 `checkpoint_interval` 包保留一个检查点，默认 64 包（48 kHz 下约 1.4 s）。数量超过 `max_checkpoints`（默认 1024）时，隔一个删一个并把间隔加倍，所以内存有上限；每个检查点通常只有几 KB。
 - **定位**：`seek(frame)` 只选起点：当前解码器离目标更近就原地继续，否则恢复目标前一包之前的最后一个检查点。下一次 `read` 先推进到目标前一包，完整解码它以重建 overlap，再输出目标帧。读包和 `extend_index` 经过检查点位置时都会保存检查点。索引覆盖目标后，一次 seek 至多推进 `间隔 − 1` 包、完整解码 2 包；索引尚未覆盖的位置要从最后一个检查点向前推进，代价随距离增长。
 - **建索引**：`extend_index(max_packets)` 用解码器的克隆只推进状态，处理至多 `max_packets` 包后返回；走到表末时返回 true，此后 `index_complete()` 也为 true。`indexed_frames()` 给出索引目前覆盖到的位置（检查点被稀疏化后，最后一个检查点可能早于结尾）。它在调用线程里执行：可以在加载线程里调用 `extend_index(u64::MAX)` 再把 `Playback` 交给解码线程（`Playback<File>` 是 `Send`），或者在解码线程空闲时分批调用。
-- **后台建索引**：边播边建索引用 `Indexer`。`playback.indexer(source)` 以同一输入的第二个句柄（例如再打开一次文件）建一个索引器：它自己打开 `Media`，打开时已知的包表布局（含 MP4 表的位置、大小、条目数、宽度及可选表）、流描述、cookie、时间线、长度或修改时间与播放输入不一致时拒绝。这个检查不读取音频和延迟读取的逐包表项，调用方仍须确保提供同一输入。然后从播放当前最后一个检查点出发，用解码器的克隆只推进状态，在检查点间隔的整数倍处保存检查点。`Indexer<File>` 和 `IndexBatch` 都是 `Send`，可以移到工作线程。`run(max_packets)` 扫描至多 `max_packets` 包，走到表末时返回 true；`take_batch()` 取出至今收集的检查点。由播放器把批次发回解码线程（例如用 `std::sync::mpsc`），在两次 `read`／`seek` 之间调用 `playback.merge_index(batch)`。合并按读包时相同的规则保留应有的检查点，同样稀疏化；收到表末批次后 `index_complete()` 为 true。批次必须按取出顺序全部合并：漏掉一个、导致索引出现缺口时，后续批次以 `index batch does not continue the index` 拒绝；其他播放实例的批次以 `index batch belongs to a different playback` 拒绝；被拒绝的批次不改变索引。索引器遇到失败的包时停在那里，错误带包序号，之前收集的检查点仍可取出合并；重试不会重复保存同一检查点，包括已经取出的检查点。库内仍不开线程，线程和通道由播放器决定。
+- **并行建索引**：`extend_index_parallel(max_packets, threads)` 的检查点、计数、返回值和错误都与 `extend_index` 相同，只是调用期间另开至多 `threads` 个线程。立体声、单声道和多声道流里，每包最耗时的部分（熵解码、反量化和数值校验）只读配置和本包字节，由这些线程提前完成；调用线程仍按包序读包，依次推进 DRC 历史、场景更新等跨包状态并保存检查点。所以结果与顺序执行逐位相同，只是失败包之后可能已多读了若干包。HOA 和组合流、`threads` 为 1，以及预算太小、不够分给两个线程时，都在调用线程上顺序执行。线程只在调用期间存在，返回前全部结束。
+- **后台建索引**：边播边建索引用 `Indexer`。`playback.indexer(source)` 以同一输入的第二个句柄（例如再打开一次文件）建一个索引器：它自己打开 `Media`，打开时已知的包表布局（含 MP4 表的位置、大小、条目数、宽度及可选表）、流描述、cookie、时间线、长度或修改时间与播放输入不一致时拒绝。这个检查不读取音频和延迟读取的逐包表项，调用方仍须确保提供同一输入。然后从播放当前最后一个检查点出发，用解码器的克隆只推进状态，在检查点间隔的整数倍处保存检查点。`Indexer<File>` 和 `IndexBatch` 都是 `Send`，可以移到工作线程。`run(max_packets)` 扫描至多 `max_packets` 包，走到表末时返回 true；`take_batch()` 取出至今收集的检查点。由播放器把批次发回解码线程（例如用 `std::sync::mpsc`），在两次 `read`／`seek` 之间调用 `playback.merge_index(batch)`。合并按读包时相同的规则保留应有的检查点，同样稀疏化；收到表末批次后 `index_complete()` 为 true。批次必须按取出顺序全部合并：漏掉一个、导致索引出现缺口时，后续批次以 `index batch does not continue the index` 拒绝；其他播放实例的批次以 `index batch belongs to a different playback` 拒绝；被拒绝的批次不改变索引。索引器遇到失败的包时停在那里，错误带包序号，之前收集的检查点仍可取出合并；重试不会重复保存同一检查点，包括已经取出的检查点。`run_parallel(max_packets, threads)` 与 `run` 的关系，同 `extend_index_parallel` 与 `extend_index`。除这两个 `*_parallel` 方法在调用期间使用调用方指定数量的线程外，库内不开线程；后台线程和通道由播放器决定。
 
 ```rust
 let mut indexer = playback.indexer(std::fs::File::open(path)?)?;
@@ -227,11 +228,12 @@ for batch in received.try_iter() {
 ```
 - **错误**：解码失败时，播放停在失败的包上：错误带包序号，位置不变，重试会得到相同的错误。这里不跳包、不猜测状态，所以该包之后的位置无法到达，之前的位置仍可 seek。读源错误同样不移动位置，来源恢复后可以重试。
 
-`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
+`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
 
 ```sh
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --start 480000 --frames 8192
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --background
+cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --index-threads 8 --start 480000 --frames 8192
 ```
 
 ### 播放性能
@@ -250,14 +252,16 @@ cargo run --release -p apac-container --example playback -- input.m4a output.f32
 - 建好索引后，定位加首次读取中位约 3.8 ms，p95 约 23 ms，最大约 57 ms。
 - 约 192 万次读块中有 60 次超过该采样率下 1024 帧的时长。因此不要在音频回调里直接解码：在工作线程解码，通过缓冲向回调供数。
 - 真实码流的状态扫描仍要完成熵解码、反量化和 TNS／BWE2 等数值运算，只省去合成，所以建索引只比完整解码快约 1.5–2.5 倍。4–11 分钟的曲目完整建索引约需 2–7 s，34.7 分钟的 24 ch 曲目约需 27.5 s；没有索引时首次定位到后段的耗时与之相当（后者约 32 s）。长曲目应在开始播放时就用 `Indexer` 在后台建索引，并在索引覆盖前提示定位较慢。
+- 离散声道流可以用 `extend_index_parallel`／`Indexer::run_parallel` 把这部分分到多个线程上（这一项不在上述 M4 Pro 测试内）。在 4 vCPU 云端 Linux 虚拟机（Intel Xeon 2.1 GHz）上，合成的高码率测试流（启用 TNS 和 CAC，每包约 1.4–8 KB）用 4 个线程建索引，24 ch 约为单线程的 3.3–3.9 倍，12 ch 约 2.7–2.9 倍。收益取决于每包可并行的计算量：包只有数十字节的夹具流主要耗在按序完成的部分，12–24 ch 约 1.3–1.6 倍，单声道和立体声没有收益；HOA 不变。
 
 这些数字绑定上述平台、版本和素材，不构成其他平台的运行验收。
 
-`crates/apac-container/examples/realtime.rs` 在任意 CAF／MP4 文件上测量同样的指标：每个文件从头到尾解码 `--repeat` 遍（默认 3），报告中位倍速、完整建索引的倍速，以及单次 `Playback::read`（至多一包、1024 帧）耗时的 p50／p99／最大值与 1024 帧时长之比。没有有效音频帧的文件以 `input has no valid audio frames` 报错，继续测量后续文件，最终退出码为 1。没有真实素材时，冻结状态夹具可以加长后写成 CAF／MP4 测试文件（默认每个 3000 包，约 64 s）作为可复现的基线：
+`crates/apac-container/examples/realtime.rs` 在任意 CAF／MP4 文件上测量同样的指标：每个文件从头到尾解码 `--repeat` 遍（默认 3；为 0 时只测建索引），报告中位倍速、完整建索引的倍速（`--index-threads N` 时用 N 个线程），以及单次 `Playback::read`（至多一包、1024 帧）耗时的 p50／p99／最大值与 1024 帧时长之比。没有有效音频帧的文件以 `input has no valid audio frames` 报错，继续测量后续文件，最终退出码为 1。没有真实素材时，冻结状态夹具可以加长后写成 CAF／MP4 测试文件（默认每个 3000 包，约 64 s）作为可复现的基线：
 
 ```sh
 APAC_BENCH_DIR=bench-streams cargo test --release -p apac-container --lib write_benchmark_streams -- --ignored
 cargo run --release -p apac-container --example realtime -- bench-streams/*.caf bench-streams/*.m4a
+cargo run --release -p apac-container --example realtime -- --repeat 0 --index-threads 8 bench-streams/*.caf
 ```
 
 夹具包只有数十到数百字节，大多不启用 TNS／BWE2，远小于真实码率，只适合比较同一机器上的版本差异，不能代表真实素材：在一颗 2.8 GHz Xeon 云端 vCPU 上，其解码倍速（22.2 约 38×、7.1.4 约 75×、7.1 约 95–115×）高于上表，建索引倍速（约 70–1100×）更比真实素材高出一个数量级。

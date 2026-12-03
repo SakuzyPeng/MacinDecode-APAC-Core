@@ -39,7 +39,8 @@ pub use channels::{
     ElementReport, parse_channel_packet,
 };
 pub use channels::{
-    ScanWorkspace, parse_channel_packet_with_state, scan_channel_packet, scan_hoa_packet,
+    PacketScanner, ScanWorkspace, ScannedPacket, parse_channel_packet_with_state,
+    scan_channel_packet, scan_hoa_packet,
 };
 pub use hoa_salient::ORDER1_PROFILE as HOA_SALIENT_ORDER1_PROFILE;
 pub use hoa_salient::{
@@ -319,6 +320,32 @@ struct Parser<'a> {
     mode: ParseMode,
     bits: BitReader<'a>,
     report: FrameReport,
+}
+/// A parser detached from its input, so it can move between threads and
+/// resume over the same bytes ([`Parser::pause`]).
+struct PausedParser {
+    mode: ParseMode,
+    bits: (usize, usize),
+    report: FrameReport,
+}
+impl<'a> Parser<'a> {
+    fn pause(self) -> PausedParser {
+        PausedParser {
+            mode: self.mode,
+            bits: self.bits.bounds(),
+            report: self.report,
+        }
+    }
+}
+impl PausedParser {
+    /// Continue over `data`, the bytes the paused parser was reading.
+    fn resume(self, data: &[u8]) -> Parser<'_> {
+        Parser {
+            mode: self.mode,
+            bits: BitReader::resume(data, self.bits),
+            report: self.report,
+        }
+    }
 }
 #[cfg(test)]
 mod asp_tests;

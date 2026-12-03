@@ -187,7 +187,8 @@ for packet in packets {
 ```
 
 使用 CAC 的流需要开启 `apac-core` 的 `cac` feature。文件级解码与双向 seek 使用 `Reader`，
-面向播放器的快速打开、按帧 seek 和后台索引使用 `Media`／`Playback`／`Indexer`。
+面向播放器的快速打开、按帧 seek 和后台索引使用 `Media`／`Playback`／`Indexer`，
+离散声道流的索引可在调用期间用多个线程建立（`extend_index_parallel`／`run_parallel`）。
 完整接口、代码示例和限制见[解码与库接口](guide/decoding.md)。生成 API 文档：
 
 ```sh

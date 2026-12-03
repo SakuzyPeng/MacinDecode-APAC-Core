@@ -5,18 +5,22 @@
 //! ```sh
 //! cargo run --release -p apac-container --example realtime -- a.caf b.m4a
 //! cargo run --release -p apac-container --example realtime -- --repeat 5 *.caf
+//! cargo run --release -p apac-container --example realtime -- --repeat 0 --index-threads 8 *.caf
 //! ```
 //!
 //! Each file is opened, decoded from start to end `--repeat` times (default
-//! 3) and indexed once on a fresh `Playback`. The speed is the decoded audio
-//! duration over the decoding time; the median pass is reported. Read times
-//! cover one `Playback::read` call (at most one packet, 1024 frames) over all
-//! passes and are compared with the 1024-frame budget at the stream's sample
-//! rate, which a decoder feeding an audio callback has to meet. One line per
-//! file goes to stdout, errors to stderr. Files with no valid audio frames
+//! 3; 0 measures indexing alone) and indexed once on a fresh `Playback`, with
+//! `Playback::extend_index_parallel` on `--index-threads` threads (default 1,
+//! which is `Playback::extend_index`). The speed is the audio duration over
+//! the decoding or indexing time; the median decoding pass is reported. Read
+//! times cover one `Playback::read` call (at most one packet, 1024 frames)
+//! over all passes and are compared with the 1024-frame budget at the
+//! stream's sample rate, which a decoder feeding an audio callback has to
+//! meet. One line per file goes to stdout, errors to stderr. Files with no
+//! valid audio frames
 //! report an error and do not stop the remaining files from being measured.
 use apac_container::{Error, Media, Playback, ReadError, Source};
-use std::{fs::File, process::ExitCode, time::Instant};
+use std::{fs::File, num::NonZeroUsize, process::ExitCode, time::Instant};
 
 struct Row {
     kind: String,
@@ -37,6 +41,7 @@ fn open(path: &str) -> Result<Playback<File>, ReadError<Error>> {
 fn measure<R: Source>(
     mut open_input: impl FnMut() -> Result<Playback<R>, ReadError<Error>>,
     repeat: usize,
+    index_threads: NonZeroUsize,
 ) -> Result<Row, ReadError<Error>> {
     let timer = Instant::now();
     let mut playback = open_input()?;
@@ -69,7 +74,7 @@ fn measure<R: Source>(
     }
     let mut fresh = open_input()?;
     let timer = Instant::now();
-    fresh.extend_index(u64::MAX)?;
+    fresh.extend_index_parallel(u64::MAX, index_threads)?;
     let index_speed = seconds / timer.elapsed().as_secs_f64();
     Ok(Row {
         kind,
@@ -90,23 +95,29 @@ fn quantile(values: &[f64], q: f64) -> f64 {
 
 fn main() -> ExitCode {
     let mut repeat = 3;
+    let mut index_threads = NonZeroUsize::MIN;
     let mut paths = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--repeat" {
-            match args.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0) {
-                Some(n) => repeat = n,
-                None => {
-                    eprintln!("--repeat: expected a positive count");
-                    return ExitCode::from(2);
-                }
+        if arg == "--repeat" || arg == "--index-threads" {
+            let Some(n) = args.next().and_then(|v| v.parse().ok()) else {
+                eprintln!("{arg}: expected a count");
+                return ExitCode::from(2);
+            };
+            if arg == "--repeat" {
+                repeat = n;
+            } else if let Some(n) = NonZeroUsize::new(n) {
+                index_threads = n;
+            } else {
+                eprintln!("{arg}: expected a positive count");
+                return ExitCode::from(2);
             }
         } else {
             paths.push(arg);
         }
     }
     if paths.is_empty() {
-        eprintln!("usage: realtime [--repeat N] <input.caf|input.mp4>...");
+        eprintln!("usage: realtime [--repeat N] [--index-threads N] <input.caf|input.mp4>...");
         return ExitCode::from(2);
     }
     println!(
@@ -116,7 +127,7 @@ fn main() -> ExitCode {
     println!("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
     let mut failed = false;
     for path in &paths {
-        let mut row = match measure(|| open(path), repeat) {
+        let mut row = match measure(|| open(path), repeat, index_threads) {
             Ok(row) => row,
             Err(error) => {
                 eprintln!("{path}: {error}");
@@ -127,26 +138,30 @@ fn main() -> ExitCode {
         row.speeds.sort_by(f64::total_cmp);
         row.reads_ms.sort_by(f64::total_cmp);
         let budget_ms = 1024e3 / row.rate as f64;
-        let max_ms = row.reads_ms.last().copied().unwrap_or(0.0);
         let name = std::path::Path::new(path)
             .file_name()
             .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+        // Without decoding passes, only the index column is measured.
+        let (decode, reads, share) = match (row.speeds.first(), row.reads_ms.last()) {
+            (Some(min), Some(&max_ms)) => (
+                format!(
+                    "{:.1} ({min:.1}–{:.1})",
+                    quantile(&row.speeds, 0.5),
+                    row.speeds[row.speeds.len() - 1]
+                ),
+                format!(
+                    "{:.3} / {:.3} / {max_ms:.3}",
+                    quantile(&row.reads_ms, 0.5),
+                    quantile(&row.reads_ms, 0.99)
+                ),
+                format!("{:.1}%", 100.0 * max_ms / budget_ms),
+            ),
+            _ => ("-".into(), "-".into(), "-".into()),
+        };
         println!(
-            "| {name} | {} | {} | {} | {:.1} | {:.2} | {:.0} | {:.1} ({:.1}–{:.1}) | \
-             {:.3} / {:.3} / {:.3} | {budget_ms:.2} | {:.1}% |",
-            row.kind,
-            row.channels,
-            row.rate,
-            row.seconds,
-            row.open_ms,
-            row.index_speed,
-            quantile(&row.speeds, 0.5),
-            row.speeds[0],
-            row.speeds[row.speeds.len() - 1],
-            quantile(&row.reads_ms, 0.5),
-            quantile(&row.reads_ms, 0.99),
-            max_ms,
-            100.0 * max_ms / budget_ms,
+            "| {name} | {} | {} | {} | {:.1} | {:.2} | {:.0} | {decode} | {reads} | \
+             {budget_ms:.2} | {share} |",
+            row.kind, row.channels, row.rate, row.seconds, row.open_ms, row.index_speed,
         );
     }
     if failed {
@@ -214,13 +229,16 @@ mod tests {
 
     #[test]
     fn zero_audio_frames_return_an_error_and_later_inputs_can_be_measured() {
-        for trimmed in [true, false] {
+        for (trimmed, repeat, threads) in
+            [(true, 2, 1), (false, 2, 1), (false, 2, 4), (false, 0, 2)]
+        {
             let file = input(trimmed);
             // A wholly trimmed file is valid; only the benchmark rejects it.
             apac_container::CafReader::new(Cursor::new(&file)).unwrap();
             let result = measure(
                 || Playback::open(Media::open(Cursor::new(&file)).unwrap()),
-                2,
+                repeat,
+                NonZeroUsize::new(threads).unwrap(),
             );
             if trimmed {
                 assert!(matches!(result, Err(ReadError::Invalid {
@@ -228,9 +246,9 @@ mod tests {
                 }) if message == "input has no valid audio frames"));
             } else {
                 let row = result.unwrap();
-                assert!(row.seconds > 0.0);
-                assert_eq!(row.speeds.len(), 2);
-                assert_eq!(row.reads_ms.len(), 2);
+                assert!(row.seconds > 0.0 && row.index_speed > 0.0);
+                assert_eq!(row.speeds.len(), repeat);
+                assert_eq!(row.reads_ms.len(), repeat);
             }
         }
     }

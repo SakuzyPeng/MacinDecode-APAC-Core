@@ -283,3 +283,44 @@ fn absent_core_still_parses_drc_and_only_the_encoder_zero_tail_is_allowed() {
     );
     assert!(value(&Decoder::from_cookie(&cookie()).unwrap())["parameters"] != json!(null));
 }
+#[test]
+fn scanned_drc_and_preroll_packets_advance_exactly_like_advance() {
+    let config = cookie();
+    let active = packet(true, None, None, false);
+    let child = packet(true, Some((21, false, 0)), None, false);
+    let absent = packet(false, None, None, false);
+    let mut invalid_inner = packet(false, Some((55, true, 0)), None, false);
+    invalid_inner[21 / 8] |= 1 << (7 - 21 % 8);
+    let mut missing = packet(false, Some((77, false, 0)), None, false);
+    missing.truncate(missing.len() - 2);
+    let packets = [
+        active.clone(),
+        // An embedded frame updating loudness, then a tail that fails.
+        packet(true, Some((55, false, 0)), Some(&child), true),
+        absent.clone(),
+        // An embedded frame whose DRC header is rejected.
+        packet(false, None, Some(&invalid_inner), false),
+        missing,
+        // Loudness from the embedded frame, then from the outer frame.
+        packet(true, Some((55, false, 0)), Some(&child), false),
+        packet(true, None, Some(&active), false),
+        packet(false, Some((99, true, 0)), None, false),
+        absent,
+    ];
+    let mut reference = Decoder::from_cookie(&config).unwrap();
+    let mut decoder = Decoder::from_cookie(&config).unwrap();
+    let mut scanner = decoder.packet_scanner().unwrap();
+    let mut completed = 0;
+    for packet in &packets {
+        let expected = reference.advance(packet);
+        let actual = decoder.advance_scanned(scanner.scan(packet.clone()));
+        assert_eq!(actual, expected);
+        completed += u64::from(actual.is_ok());
+        assert_eq!(value(&decoder), value(&reference));
+        assert_eq!(decoder.metadata_sha256(), reference.metadata_sha256());
+        assert_eq!(decoder.generation, reference.generation);
+    }
+    assert_eq!(completed, 6);
+    assert_eq!(loudness(&decoder), 99);
+    assert_eq!(decoder.drc.previous_nodes[0].gain_eighth_db, 12);
+}

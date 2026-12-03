@@ -18,6 +18,20 @@ impl<'a> BitReader<'a> {
     pub(crate) fn data(&self) -> &'a [u8] {
         self.data
     }
+    /// The position and end, for [`Self::resume`].
+    pub(crate) fn bounds(&self) -> (usize, usize) {
+        (self.position, self.end)
+    }
+    /// A reader over `data` continuing at the bounds [`Self::bounds`] returned
+    /// for a reader over the same data.
+    pub(crate) fn resume(data: &'a [u8], (position, end): (usize, usize)) -> Self {
+        debug_assert!(position <= end && end <= data.len().saturating_mul(8));
+        Self {
+            data,
+            position,
+            end,
+        }
+    }
     pub fn position(&self) -> usize {
         self.position
     }

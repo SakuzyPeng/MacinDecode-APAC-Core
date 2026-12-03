@@ -9,7 +9,10 @@
 //! - **Decoding** (crate root): parse a cookie once into a [`Config`], build a
 //!   [`Decoder`] and decode packets into interleaved `f32` PCM, 1024 frames
 //!   per packet. [`Decoder::advance`] moves the state without synthesis for
-//!   fast access; [`Decoder::checkpoint`] and [`Decoder::restore`] save and
+//!   fast access; for discrete-channel streams, a [`PacketScanner`] runs the
+//!   state-independent part of it on any thread and
+//!   [`Decoder::advance_scanned`] finishes it in packet order;
+//!   [`Decoder::checkpoint`] and [`Decoder::restore`] save and
 //!   return to the state between packets for seeking; [`Decoder::parse`] and
 //!   [`Decoder::synthesize`] split [`Decoder::decode`] into its two stages.
 //!   A failed call changes nothing.
@@ -85,7 +88,7 @@ mod tables;
 
 pub use config::{Config, ParseError};
 pub use error::DecodeError;
-pub use frame::MAX_PACKET_BUFFER;
+pub use frame::{MAX_PACKET_BUFFER, PacketScanner, ScannedPacket};
 pub use model::ChannelLayout;
 pub use synthesis::{
     AdvanceInfo, Checkpoint, Decoder, FrameInfo, ParsedPacket, StreamInfo, StreamKind,

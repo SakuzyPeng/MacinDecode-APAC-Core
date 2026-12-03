@@ -320,3 +320,113 @@ fn moving_a_decoder_preserves_its_parsed_packets() {
         assert_eq!(pcm(out), pcm(reference.decode_vec(&first).unwrap()));
     }
 }
+
+/// `advance` on `reference`; on `decoder`, the same packet scanned by
+/// `scanner` and finished by `advance_scanned`. Both must agree on the
+/// result and on the state afterwards, overlap included.
+fn advance_both(
+    reference: &mut Decoder,
+    decoder: &mut Decoder,
+    scanner: &mut crate::PacketScanner,
+    packet: &[u8],
+) {
+    let expected = reference.advance(packet);
+    let actual = decoder.advance_scanned(scanner.scan(packet.to_vec()));
+    assert_eq!(actual, expected);
+    assert_eq!(decoder.metadata_sha256(), reference.metadata_sha256());
+    assert_eq!(decoder.generation, reference.generation);
+    assert!(
+        decoder
+            .channels
+            .iter()
+            .zip(&reference.channels)
+            .all(|(a, b)| a.overlap == b.overlap)
+    );
+}
+
+#[test]
+fn scanned_packets_advance_exactly_like_advance() {
+    for row in fixtures() {
+        let cookie = bytes(&row["cookie"]);
+        let first = bytes(&row["first"]);
+        let next = bytes(&row["next"]);
+        let mut reference = Decoder::from_cookie(&cookie).unwrap();
+        let mut decoder = Decoder::from_cookie(&cookie).unwrap();
+        // Decoded history stays as it is, stale, as with `advance`.
+        reference.decode_vec(&first).unwrap();
+        decoder.decode_vec(&first).unwrap();
+        // Scans hold no state: a clone's scanner serves the original.
+        let mut scanner = decoder.clone().packet_scanner().unwrap();
+        for packet in [&first, &next, &next, &first] {
+            advance_both(&mut reference, &mut decoder, &mut scanner, packet);
+        }
+        for key in ["last_element_error", "late_drc_error"] {
+            advance_both(
+                &mut reference,
+                &mut decoder,
+                &mut scanner,
+                &bytes(&row[key]),
+            );
+        }
+        for end in 0..first.len() {
+            advance_both(&mut reference, &mut decoder, &mut scanner, &first[..end]);
+        }
+        advance_both(&mut reference, &mut decoder, &mut scanner, &next);
+        assert_eq!(
+            pcm(decoder.decode_vec(&next).unwrap()),
+            pcm(reference.decode_vec(&next).unwrap())
+        );
+    }
+}
+
+#[test]
+fn scans_cross_clones_but_not_unrelated_decoders() {
+    let (mut discrete, mut ordered) = (0, 0);
+    for row in ownership_fixtures() {
+        let cookie = bytes(&row["cookie"]);
+        let first = bytes(&row["first"]);
+        let decoder = Decoder::from_cookie(&cookie).unwrap();
+        let Some(mut scanner) = decoder.packet_scanner() else {
+            // HOA and composite streams advance only in order.
+            assert!(matches!(
+                decoder.info().kind,
+                StreamKind::Hoa | StreamKind::Composite
+            ));
+            ordered += 1;
+            continue;
+        };
+        assert!(matches!(
+            decoder.info().kind,
+            StreamKind::Stereo | StreamKind::Channels
+        ));
+        discrete += 1;
+        let mut unrelated = Decoder::from_cookie(&cookie).unwrap();
+        let error = unrelated
+            .advance_scanned(scanner.scan(first.clone()))
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "scanned packet belongs to a different decoder"
+        );
+        assert_eq!(unrelated.generation, 0);
+        assert_eq!(
+            unrelated.metadata_sha256(),
+            Decoder::from_cookie(&cookie).unwrap().metadata_sha256()
+        );
+        let mut clone = decoder.clone();
+        let mut reference = decoder.clone();
+        assert_eq!(
+            clone.advance_scanned(scanner.clone().scan(first.clone())),
+            reference.advance(&first)
+        );
+        assert_eq!(clone.metadata_sha256(), reference.metadata_sha256());
+    }
+    assert_eq!((discrete, ordered), (7, 2));
+}
+
+#[test]
+fn scanners_and_scanned_packets_move_between_threads() {
+    fn send<T: Send + 'static>() {}
+    send::<crate::PacketScanner>();
+    send::<crate::ScannedPacket>();
+}

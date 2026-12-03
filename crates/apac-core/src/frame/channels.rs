@@ -2,7 +2,7 @@
 use super::ParseMode;
 use super::{
     CacChannelSpectrum, CacData, ChannelSpectrum, DrcPayload, FrameReport, PacketTail, Parser,
-    TnsChannel, TnsChannelSpectrum, UnparsedRange,
+    PausedParser, TnsChannel, TnsChannelSpectrum, UnparsedRange,
     bwe2::{self, Bwe2ChannelSpectrum, ElementBwe2Data},
     cac,
     drc::{self, DrcContext, DrcState},
@@ -17,6 +17,7 @@ use crate::{
     model::{ChannelLayout, SCHEMA_VERSION, sha256},
 };
 use alloc::collections::BTreeMap;
+use core::ops::ControlFlow;
 
 /// State profile of mono and multichannel decoding.
 pub const STATE_PROFILE: &str = "apac-channel-state-v1";
@@ -684,6 +685,217 @@ pub fn scan_hoa_packet(
     Ok(report)
 }
 
+/// Scans discrete-channel packets ahead of the stream state, on any thread:
+/// the part of [`Decoder::advance`] that reads only the packet and the
+/// configuration. [`Decoder::advance_scanned`] finishes each scan in packet
+/// order.
+///
+/// [`Decoder::packet_scanner`] creates it. Each clone has its own working
+/// buffers; give each thread one.
+///
+/// [`Decoder::advance`]: crate::Decoder::advance
+/// [`Decoder::advance_scanned`]: crate::Decoder::advance_scanned
+/// [`Decoder::packet_scanner`]: crate::Decoder::packet_scanner
+pub struct PacketScanner {
+    context: ChannelFrameContext,
+    stream: Arc<()>,
+    scratch: ScanWorkspace,
+}
+impl Clone for PacketScanner {
+    fn clone(&self) -> Self {
+        Self::new(self.context.clone(), Arc::clone(&self.stream))
+    }
+}
+impl PacketScanner {
+    /// A scanner for packets of `context`, tagged with the decoder
+    /// construction `stream`.
+    pub(crate) fn new(context: ChannelFrameContext, stream: Arc<()>) -> Self {
+        Self {
+            context,
+            stream,
+            scratch: ScanWorkspace::default(),
+        }
+    }
+    /// Scan one outer packet, keeping its bytes for
+    /// [`Decoder::advance_scanned`](crate::Decoder::advance_scanned).
+    pub fn scan(&mut self, packet: Vec<u8>) -> ScannedPacket {
+        let core = scan_channel_core(&self.context, &packet, &mut self.scratch);
+        ScannedPacket {
+            stream: Arc::clone(&self.stream),
+            packet,
+            core,
+        }
+    }
+}
+
+/// One outer packet [`PacketScanner::scan`] scanned, awaiting
+/// [`Decoder::advance_scanned`](crate::Decoder::advance_scanned).
+pub struct ScannedPacket {
+    stream: Arc<()>,
+    packet: Vec<u8>,
+    core: CoreScan,
+}
+impl ScannedPacket {
+    /// The decoder construction the scan belongs to.
+    pub(crate) fn stream(&self) -> &Arc<()> {
+        &self.stream
+    }
+    /// Finish the packet from `state` as [`scan_channel_packet`] does, with
+    /// `state` advanced: its report without element reports or channel
+    /// labels, which the scanning thread freed, then the present elements of
+    /// its frames and the elements dequantized to scan it. `Err` returns the
+    /// packet, with `state` unchanged, when it does not complete; scanning it
+    /// in order reports why.
+    pub(crate) fn finish(
+        self,
+        context: &ChannelFrameContext,
+        state: &mut DrcState,
+    ) -> Result<(ChannelPacketReport, u64, u64), Vec<u8>> {
+        let numeric_elements = self.core.numeric_elements;
+        match scan_channel_tail(context, &self.packet, self.core, state) {
+            Some((report, present_elements)) => Ok((report, present_elements, numeric_elements)),
+            None => Err(self.packet),
+        }
+    }
+}
+
+/// The part of [`scan_channel_packet`] that reads only the configuration and
+/// the packet: the heads and cores of a discrete-channel packet and of its
+/// embedded preroll frame. [`scan_channel_tail`] finishes it in packet order.
+struct CoreScan {
+    /// Elements whose spectra were dequantized while scanning the cores.
+    numeric_elements: u64,
+    /// `None` when the packet must be scanned in order instead.
+    frames: Option<CoreFrames>,
+}
+struct CoreFrames {
+    parser: PausedParser,
+    /// The report so far, without element reports or channel labels.
+    report: ChannelPacketReport,
+    /// The embedded preroll frame: its bit range, parser and report.
+    preroll: Option<(usize, usize, PausedParser, ChannelPacketReport)>,
+    /// Present elements in both frames.
+    present_elements: u64,
+}
+
+/// Scan the state-independent part of `packet` on any thread.
+fn scan_channel_core(
+    context: &ChannelFrameContext,
+    packet: &[u8],
+    scratch: &mut ScanWorkspace,
+) -> CoreScan {
+    scratch.numeric_elements = 0;
+    let frames = scan_cores(context, packet, scratch).ok().flatten();
+    CoreScan {
+        numeric_elements: scratch.numeric_elements,
+        frames,
+    }
+}
+
+/// The head and core steps of [`parse_impl`] in scan mode, embedded frame
+/// first. Neither reads the DRC state, so they may run ahead of it.
+fn scan_cores(
+    context: &ChannelFrameContext,
+    packet: &[u8],
+    scratch: &mut ScanWorkspace,
+) -> Result<Option<CoreFrames>, ParseError> {
+    if context.hoa.is_some() {
+        return Ok(None);
+    }
+    let ControlFlow::Continue((mut parser, mut report, code)) =
+        parse_head(context, packet, ParseMode::Scan)?
+    else {
+        return Ok(None);
+    };
+    let mut preroll = None;
+    if let Some((start, end)) = parser.report.preroll {
+        let embedded = &packet[start / 8..end / 8];
+        let ControlFlow::Continue((mut inner, mut inner_report, inner_code)) =
+            parse_head(context, embedded, ParseMode::Scan)?
+        else {
+            return Ok(None);
+        };
+        if inner.report.preroll.is_some()
+            || read_core(
+                context,
+                &mut inner,
+                &mut inner_report,
+                &mut None,
+                scratch,
+                inner_code,
+            )?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        preroll = Some((start, end, inner.pause(), inner_report));
+    }
+    if read_core(context, &mut parser, &mut report, &mut None, scratch, code)?.is_some() {
+        return Ok(None);
+    }
+    let mut present_elements = shed(&mut report);
+    if let Some((.., inner_report)) = &mut preroll {
+        present_elements += shed(inner_report);
+    }
+    Ok(Some(CoreFrames {
+        parser: parser.pause(),
+        report,
+        preroll,
+        present_elements,
+    }))
+}
+
+/// Free the element reports and channel labels of a scanned frame here, on
+/// the scanning thread, and count its present elements: the tails read
+/// neither, and the fast-access counts need only that number.
+fn shed(report: &mut ChannelPacketReport) -> u64 {
+    let present = report.elements.iter().filter(|e| e.present).count() as u64;
+    report.elements = Vec::new();
+    report.channel_labels = Vec::new();
+    present
+}
+
+/// Finish `packet`, which [`scan_channel_core`] scanned, continuing `state`
+/// as [`scan_channel_packet`] does: the report, without element reports or
+/// channel labels, and the present elements. `None`, with `state` unchanged,
+/// when the packet does not complete: the caller scans it in order, which
+/// reports why.
+fn scan_channel_tail(
+    context: &ChannelFrameContext,
+    packet: &[u8],
+    core: CoreScan,
+    state: &mut DrcState,
+) -> Option<(ChannelPacketReport, u64)> {
+    let CoreFrames {
+        parser,
+        mut report,
+        preroll,
+        present_elements,
+    } = core.frames?;
+    let mut parser = parser.resume(packet);
+    let mut next = state.clone();
+    if let Some((start, end, inner, inner_report)) = preroll {
+        let embedded = &packet[start / 8..end / 8];
+        let inner = parse_tail(
+            context,
+            embedded,
+            inner.resume(embedded),
+            inner_report,
+            &mut next,
+        )
+        .ok()?;
+        if !merge_preroll(&mut parser, &mut report, inner, start, end) {
+            return None;
+        }
+    }
+    let report = parse_tail(context, packet, parser, report, &mut next).ok()?;
+    if !report.packet_complete {
+        return None;
+    }
+    *state = next;
+    Some((report, present_elements))
+}
+
 fn parse_impl(
     context: &ChannelFrameContext,
     packet: &[u8],
@@ -692,6 +904,54 @@ fn parse_impl(
     scratch: &mut ScanWorkspace,
     hoa_state: &mut Option<super::hoa::HoaState>,
 ) -> Result<ChannelPacketReport, ParseError> {
+    let (mut parser, mut result, code) = match parse_head(context, packet, mode)? {
+        ControlFlow::Break(report) => return Ok(report),
+        ControlFlow::Continue(head) => head,
+    };
+    let mut next = state.clone();
+    let mut next_hoa = hoa_state.clone();
+    if let Some((start, end)) = parser.report.preroll {
+        let nested = parse_impl(
+            context,
+            &packet[start / 8..end / 8],
+            &mut next,
+            mode,
+            scratch,
+            &mut next_hoa,
+        )
+        .map_err(|e| preroll_error(e, start))?;
+        if !merge_preroll(&mut parser, &mut result, nested, start, end) {
+            return finish(result, parser, "embedded_preroll_incomplete");
+        }
+    }
+    if let Some(reason) = read_core(
+        context,
+        &mut parser,
+        &mut result,
+        &mut next_hoa,
+        scratch,
+        code,
+    )? {
+        return finish(result, parser, &reason);
+    }
+    let report = parse_tail(context, packet, parser, result, &mut next)?;
+    if report.packet_complete {
+        *state = next;
+        *hoa_state = next_hoa;
+    }
+    Ok(report)
+}
+
+type Head<'a> = ControlFlow<ChannelPacketReport, (Parser<'a>, ChannelPacketReport, u64)>;
+
+/// Read up to the core: input limits, the frame type and ASP framing. Breaks
+/// with the report of a packet that ends there (unsupported configuration or
+/// framing); otherwise continues with the parser, the report and the type.
+fn parse_head<'a>(
+    context: &ChannelFrameContext,
+    packet: &'a [u8],
+    mode: ParseMode,
+) -> Result<Head<'a>, ParseError> {
     if packet.is_empty() || packet.len() > MAX_PACKET_BUFFER {
         return Err(ParseError::new(
             0,
@@ -731,7 +991,7 @@ fn parse_impl(
         bits: BitReader::new(packet),
         report: frame.clone(),
     };
-    let mut result = core_report(context, frame);
+    let result = core_report(context, frame);
     let code = if context.asp_header {
         parser.take("frame.type_code", 2)?
     } else {
@@ -740,76 +1000,78 @@ fn parse_impl(
     if let Some(reason) = &context.rejection {
         let mut report = finish(result, parser, reason)?;
         report.frame.status = ParseStatus::Unsupported;
-        return Ok(report);
+        return Ok(ControlFlow::Break(report));
     }
     if let Some(reason) = parser.asp_bounded(code, context.maximum_preroll_bytes)? {
-        return finish(result, parser, reason);
+        return finish(result, parser, reason).map(ControlFlow::Break);
     }
-    let mut next = state.clone();
-    let mut next_hoa = hoa_state.clone();
-    if let Some((start, end)) = parser.report.preroll {
-        let nested = parse_impl(
-            context,
-            &packet[start / 8..end / 8],
-            &mut next,
-            mode,
-            scratch,
-            &mut next_hoa,
-        )
-        .map_err(|mut e| {
-            let local = e.bit_offset;
-            e.bit_offset += start;
-            e.message = format!("embedded preroll at local bit {local}: {}", e.message).into();
-            e
-        })?;
-        parser
-            .report
-            .unknown_ranges
-            .retain(|r| !(r.bit_offset >= start && r.bit_offset < end));
-        for field in &nested.frame.fields {
-            if field.name == "frame.type_code" {
-                continue;
-            }
-            let mut field = field.clone();
-            field.name = format!("asp.preroll.{}", field.name);
-            field.bit_offset += start;
-            parser.report.fields.push(field);
+    Ok(ControlFlow::Continue((parser, result, code)))
+}
+
+fn preroll_error(mut e: ParseError, start: usize) -> ParseError {
+    let local = e.bit_offset;
+    e.bit_offset += start;
+    e.message = format!("embedded preroll at local bit {local}: {}", e.message).into();
+    e
+}
+
+/// Move the embedded preroll frame `nested`, read from bits `start..end`, into
+/// the outer packet; whether that frame was complete.
+fn merge_preroll(
+    parser: &mut Parser<'_>,
+    result: &mut ChannelPacketReport,
+    nested: ChannelPacketReport,
+    start: usize,
+    end: usize,
+) -> bool {
+    parser
+        .report
+        .unknown_ranges
+        .retain(|r| !(r.bit_offset >= start && r.bit_offset < end));
+    for field in &nested.frame.fields {
+        if field.name == "frame.type_code" {
+            continue;
         }
-        for r in &nested.frame.unknown_ranges {
-            parser.report.unknown_ranges.push(UnparsedRange {
-                bit_offset: start + r.bit_offset,
-                bit_length: r.bit_length,
-                reason: format!("embedded preroll: {}", r.reason),
-            });
-        }
-        for d in &nested.frame.diagnostics {
-            parser.report.diagnostics.push(Diagnostic {
-                bit_offset: start + d.bit_offset,
-                message: format!("embedded preroll: {}", d.message),
-            });
-        }
-        let complete = nested.packet_complete;
-        result.embedded_preroll = Some(ChannelPreroll {
-            start_bit_offset: start,
-            end_bit_offset: end,
-            report: Box::new(nested),
+        let mut field = field.clone();
+        field.name = format!("asp.preroll.{}", field.name);
+        field.bit_offset += start;
+        parser.report.fields.push(field);
+    }
+    for r in &nested.frame.unknown_ranges {
+        parser.report.unknown_ranges.push(UnparsedRange {
+            bit_offset: start + r.bit_offset,
+            bit_length: r.bit_length,
+            reason: format!("embedded preroll: {}", r.reason),
         });
-        if !complete {
-            return finish(result, parser, "embedded_preroll_incomplete");
-        }
     }
-    if let Some(reason) = read_core(
-        context,
-        &mut parser,
-        &mut result,
-        &mut next_hoa,
-        scratch,
-        code,
-    )? {
-        return finish(result, parser, &reason);
+    for d in &nested.frame.diagnostics {
+        parser.report.diagnostics.push(Diagnostic {
+            bit_offset: start + d.bit_offset,
+            message: format!("embedded preroll: {}", d.message),
+        });
     }
+    let complete = nested.packet_complete;
+    result.embedded_preroll = Some(ChannelPreroll {
+        start_bit_offset: start,
+        end_bit_offset: end,
+        report: Box::new(nested),
+    });
+    complete
+}
+
+/// Read the packet tail after the core (scene graph and update, DRC payload,
+/// trimming, custom data, terminators and alignment), continuing `next`. The
+/// caller keeps `next` only when the returned packet is complete.
+fn parse_tail(
+    context: &ChannelFrameContext,
+    packet: &[u8],
+    mut parser: Parser<'_>,
+    mut result: ChannelPacketReport,
+    next: &mut DrcState,
+) -> Result<ChannelPacketReport, ParseError> {
+    let mode = parser.mode;
     let core_end = parser.bits.position();
-    let scene_graph = super::auxiliary::read_graph(&mut parser, &context.auxiliary, &mut next)?;
+    let scene_graph = super::auxiliary::read_graph(&mut parser, &context.auxiliary, next)?;
     let mut scene_update = None;
     if context.configuration.scene_present {
         let present = parser.flag("ancillary.audio_scenes_update_present")?;
@@ -835,7 +1097,7 @@ fn parse_impl(
         }
     }
     if context.drc.present {
-        let payload = drc::read_payload(&mut parser, &mut next, context.sample_rate_hz)?;
+        let payload = drc::read_payload(&mut parser, next, context.sample_rate_hz)?;
         result.drc_history_sufficient = Some(next.history_sufficient());
         next.advance(&payload);
         if mode.spectra() {
@@ -894,8 +1156,6 @@ fn parse_impl(
     parser.report.fields.sort_by_key(|f| f.bit_offset);
     parser.report.unknown_ranges.sort_by_key(|r| r.bit_offset);
     result.frame = parser.report;
-    *state = next;
-    *hoa_state = next_hoa;
     Ok(result)
 }
 

@@ -37,3 +37,8 @@ incremental = false
 [profile.release]
 debug = 0
 strip = "debuginfo"
+# Optimize the whole program at link time: decoding benefits from inlining
+# across crates, and one codegen unit keeps the generated code independent of
+# how the compiler partitions each crate.
+lto = "fat"
+codegen-units = 1

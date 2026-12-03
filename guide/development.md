@@ -19,6 +19,8 @@
 cargo +1.98.0 build --locked --release -p mapac
 ```
 
+release 配置启用 fat LTO，并只用一个代码单元（`codegen-units = 1`）。编译和链接比默认设置慢，换来更快的解码，性能也不再受代码单元划分影响。
+
 默认仅开启 `cac`，不包含 BWE2 数值恢复。省略 CAC 可使用 `--no-default-features`；非零 CAC 增益会返回 `cac-unavailable`。
 
 BWE2 的控制位、索引、增益与复用关系保留在 core。完整读取并校验语法后，不含 BWE2 的构建在首个活跃声道的控制位返回 `bwe2-unavailable`。全零输入、增益索引 0 和活跃的零频带 SCE 不绕过检查；CPE 零 `max_sfb` 仍按原规则门控。完整解码、快速扫描、HOA transport 和内嵌 preroll 使用同一检查。

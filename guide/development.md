@@ -19,7 +19,9 @@
 cargo +1.98.0 build --locked --release -p mapac
 ```
 
-release 配置启用 fat LTO，并只用一个代码单元（`codegen-units = 1`）。编译和链接比默认设置慢，换来更快的解码，性能也不再受代码单元划分影响。
+release 构建启用 fat LTO 以支持跨 crate 优化，并通过 `codegen-units = 1` 让目标程序的每个 Rust crate 使用一个代码生成单元。这两项设置增加了编译和链接时间。
+
+在 Apple M4 Pro（macOS arm64，Rust 1.98.0）上，使用默认功能，通过 `Playback` 完整解码两份 24 声道素材。与 `da6d784` 的 release 配置相比，`524bbaf` 在含 DRC 载荷的素材上将解码吞吐量中位数提高了 4.2%。无 DRC 载荷素材的中位数提高了 0.7%，两组测速范围重叠。
 
 默认仅开启 `cac`，不包含 BWE2 数值恢复。省略 CAC 可使用 `--no-default-features`；非零 CAC 增益会返回 `cac-unavailable`。
 

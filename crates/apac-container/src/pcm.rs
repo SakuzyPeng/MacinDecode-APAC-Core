@@ -265,8 +265,8 @@ pub struct PcmWriteResult {
 ///
 /// Samples are interleaved in the source layout. They are converted and
 /// written on the calling thread, so a write error is returned by the call
-/// that caused it. PCM payloads up to 128 KiB are hashed on the caller's
-/// thread. For larger payloads, each SHA-256 digest can run on a helper
+/// that caused it. PCM payloads smaller than 128 KiB are hashed on the caller's
+/// thread. Starting at 128 KiB, each SHA-256 digest can run on a helper
 /// thread with a bounded queue of blocks in write order. A failed write
 /// poisons the writer and [`Self::finish`] rejects incomplete output.
 pub struct PcmWriter<W: Write> {
@@ -433,7 +433,7 @@ impl StreamDigest {
         ) -> io::Result<thread::JoinHandle<Sha256>>,
     ) -> Self {
         let hash = Sha256::new_with_prefix(prefix);
-        if audio_bytes <= BLOCK_BYTES as u64 {
+        if audio_bytes < BLOCK_BYTES as u64 {
             return Self::Inline(hash);
         }
         let (blocks, received) = mpsc::sync_channel(QUEUED_BLOCKS);

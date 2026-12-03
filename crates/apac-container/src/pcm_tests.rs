@@ -426,9 +426,9 @@ fn writer_can_be_moved_into_catch_unwind() {
 }
 
 #[test]
-fn single_block_exports_hash_inline_including_at_the_block_boundary() {
+fn sub_block_exports_hash_inline() {
     let block_frames = BLOCK_BYTES / 8;
-    for frames in [0, 1, block_frames - 1, block_frames] {
+    for frames in [0, 1, block_frames - 1] {
         let plan = PcmWritePlan::new(PcmFormat::Wav, spec(2, frames as u64)).unwrap();
         let mut writer = PcmWriter::new(Vec::new(), plan).unwrap();
         assert!(matches!(writer.pcm_digest, StreamDigest::Inline(_)));
@@ -442,8 +442,8 @@ fn single_block_exports_hash_inline_including_at_the_block_boundary() {
 }
 
 #[test]
-fn automatic_and_failed_worker_startup_match_one_shot_hashes() {
-    let data: Vec<u8> = (0..400_000u32)
+fn a_full_block_attempts_worker_startup_and_hashes_correctly_after_failure() {
+    let data: Vec<u8> = (0..BLOCK_BYTES as u32)
         .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
         .collect();
     let bytes = data.len() as u64;
@@ -457,8 +457,7 @@ fn automatic_and_failed_worker_startup_match_one_shot_hashes() {
     assert!(matches!(fallback, StreamDigest::Inline(_)));
     let mut rest = data.as_slice();
     // More blocks than a digest thread queues, including empty blocks.
-    let full = BLOCK_BYTES;
-    for count in [0, 1, 63, 64, 65, 0, 4096, full, 1, full - 1, 7] {
+    for count in [0, 1, 63, 64, 65, 0, 4096, BLOCK_BYTES / 2, 1, 7] {
         let (now, later) = rest.split_at(count);
         let block = Arc::new(now.to_vec());
         automatic.update(&block).unwrap();

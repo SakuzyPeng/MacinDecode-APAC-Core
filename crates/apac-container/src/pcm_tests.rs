@@ -442,30 +442,36 @@ fn single_block_exports_hash_inline_including_at_the_block_boundary() {
 }
 
 #[test]
-fn threaded_and_inline_stream_digests_match_one_shot_hashes() {
+fn automatic_and_failed_worker_startup_match_one_shot_hashes() {
     let data: Vec<u8> = (0..400_000u32)
         .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
         .collect();
-    let mut threaded = StreamDigest::start(b"header", data.len() as u64);
-    assert!(matches!(threaded, StreamDigest::Thread { .. }));
-    let mut inline = StreamDigest::Inline(Sha256::new_with_prefix(b"header"));
+    let bytes = data.len() as u64;
+    let mut automatic = StreamDigest::start(b"header", bytes);
+    let mut attempted = false;
+    let mut fallback = StreamDigest::start_with(b"header", bytes, |_, _| {
+        attempted = true;
+        Err(io::ErrorKind::WouldBlock.into())
+    });
+    assert!(attempted);
+    assert!(matches!(fallback, StreamDigest::Inline(_)));
     let mut rest = data.as_slice();
     // More blocks than a digest thread queues, including empty blocks.
     let full = BLOCK_BYTES;
     for count in [0, 1, 63, 64, 65, 0, 4096, full, 1, full - 1, 7] {
         let (now, later) = rest.split_at(count);
         let block = Arc::new(now.to_vec());
-        threaded.update(&block).unwrap();
-        inline.update(&block).unwrap();
+        automatic.update(&block).unwrap();
+        fallback.update(&block).unwrap();
         rest = later;
     }
     let block = Arc::new(rest.to_vec());
-    threaded.update(&block).unwrap();
-    inline.update(&block).unwrap();
+    automatic.update(&block).unwrap();
+    fallback.update(&block).unwrap();
     let expected = format!(
         "{:x}",
         Sha256::digest([b"header".as_slice(), &data].concat())
     );
-    assert_eq!(threaded.finish().unwrap(), expected);
-    assert_eq!(inline.finish().unwrap(), expected);
+    assert_eq!(automatic.finish().unwrap(), expected);
+    assert_eq!(fallback.finish().unwrap(), expected);
 }

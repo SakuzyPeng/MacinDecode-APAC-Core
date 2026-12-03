@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use apac_core::ChannelLayout;
 use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
+    io::{self, Write},
     panic::AssertUnwindSafe,
     str::FromStr,
     sync::{Arc, mpsc},
@@ -405,8 +405,7 @@ fn pending_buffer(remaining: u64) -> Vec<u8> {
     Vec::with_capacity(remaining.min((2 * BLOCK_BYTES) as u64) as usize)
 }
 
-/// SHA-256 of a byte stream, hashed in order on its own thread. If no thread
-/// can be started, it hashes on the caller's thread with the same result.
+/// Computes SHA-256 over a prefix and ordered PCM blocks on a worker or the caller.
 enum StreamDigest {
     Thread {
         blocks: mpsc::SyncSender<Arc<Vec<u8>>>,
@@ -417,21 +416,31 @@ enum StreamDigest {
 }
 impl StreamDigest {
     fn start(prefix: &[u8], audio_bytes: u64) -> Self {
+        Self::start_with(prefix, audio_bytes, |mut state, received| {
+            thread::Builder::new()
+                .name("apac-pcm-sha256".into())
+                .spawn(move || {
+                    for block in received {
+                        state.update(block.as_slice());
+                    }
+                    state
+                })
+        })
+    }
+    fn start_with(
+        prefix: &[u8],
+        audio_bytes: u64,
+        spawn: impl FnOnce(
+            Sha256,
+            mpsc::Receiver<Arc<Vec<u8>>>,
+        ) -> io::Result<thread::JoinHandle<Sha256>>,
+    ) -> Self {
         let hash = Sha256::new_with_prefix(prefix);
         if audio_bytes <= BLOCK_BYTES as u64 {
             return Self::Inline(hash);
         }
-        let (blocks, received) = mpsc::sync_channel::<Arc<Vec<u8>>>(QUEUED_BLOCKS);
-        let mut state = hash.clone();
-        let worker = thread::Builder::new()
-            .name("apac-pcm-sha256".into())
-            .spawn(move || {
-                for block in received {
-                    state.update(block.as_slice());
-                }
-                state
-            });
-        match worker {
+        let (blocks, received) = mpsc::sync_channel(QUEUED_BLOCKS);
+        match spawn(hash.clone(), received) {
             Ok(worker) => Self::Thread {
                 blocks,
                 worker: AssertUnwindSafe(worker),

@@ -934,6 +934,66 @@ const THREADS: [usize; 3] = [2, 3, 4];
 fn threads(count: usize) -> NonZeroUsize {
     NonZeroUsize::new(count).unwrap()
 }
+
+#[test]
+fn scan_workers_are_limited_by_the_request_remaining_packets_and_available_cpus() {
+    let decoder = Decoder::from_cookie(&streams()[0].cookie).unwrap();
+    let largest = NonZeroUsize::MAX;
+    for (threads, budget, remaining) in [
+        (NonZeroUsize::MIN, 40, 40),
+        (largest, 0, 40),
+        (largest, 1, 40),
+        (largest, u64::MAX, 0),
+        (largest, u64::MAX, 1),
+    ] {
+        assert!(ScanPlan::new(&decoder, threads, budget, remaining).is_none());
+    }
+    let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    for (threads, budget, remaining) in [
+        (largest, u64::MAX, 3),
+        (largest, 2, u64::MAX),
+        (threads(2), 40, 40),
+    ] {
+        let plan = ScanPlan::new(&decoder, threads, budget, remaining);
+        let workers = [threads.get() as u64, budget, remaining, cpus as u64]
+            .into_iter()
+            .min()
+            .unwrap() as usize;
+        assert_eq!(plan.map(|p| p.workers), (workers > 1).then_some(workers));
+    }
+}
+
+#[test]
+fn parallel_indexing_preserves_the_separate_end_of_table_read() {
+    let stream = &streams()[0];
+    for file in [
+        stream.file.clone(),
+        grow_caf_chunk(&stream.file, b"pakt", &[1]),
+    ] {
+        let source = Shared::new(&file);
+        let mut playback = Playback::open(Media::open(source.clone()).unwrap()).unwrap();
+        let mut indexer = playback.indexer(source).unwrap();
+        let packets = playback.media().track().packet_count;
+        let threads = threads(4);
+        assert!(!playback.extend_index_parallel(0, threads).unwrap());
+        assert!(playback.scanner.is_none());
+        assert!(!indexer.run_parallel(0, threads).unwrap());
+        for budget in [packets - 1, 1] {
+            assert!(!playback.extend_index_parallel(budget, threads).unwrap());
+            assert!(!indexer.run_parallel(budget, threads).unwrap());
+        }
+        assert_eq!(playback.stats().indexed_packets, packets);
+        assert_eq!(indexer.scanned_packets(), packets);
+        let expected = CafReader::new(Shared::new(&file))
+            .map(|_| true)
+            .map_err(ReadError::Source);
+        for _ in 0..2 {
+            assert_eq!(playback.extend_index_parallel(u64::MAX, threads), expected);
+            assert_eq!(indexer.run_parallel(u64::MAX, threads), expected);
+        }
+    }
+}
+
 /// The thread counts and budgets to compare for `input`. HOA and composite
 /// streams are scanned on the calling thread whatever the count, so one
 /// count and one budget cover them. For the others, budgets of 2 give each

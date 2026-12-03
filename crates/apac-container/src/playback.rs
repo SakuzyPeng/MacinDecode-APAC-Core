@@ -162,8 +162,38 @@ fn advance_packet<R: Source>(
 
 /// The most packets in one job of a scanning thread, and the jobs queued
 /// per thread.
-const JOB_PACKETS: u64 = 16;
+const JOB_PACKETS: usize = 16;
 const JOBS_PER_THREAD: usize = 2;
+
+struct ScanPlan {
+    scanner: PacketScanner,
+    workers: usize,
+    packets_per_job: usize,
+}
+
+impl ScanPlan {
+    fn new(
+        decoder: &Decoder,
+        threads: NonZeroUsize,
+        max_packets: u64,
+        remaining_packets: u64,
+    ) -> Option<Self> {
+        let packets = usize::try_from(max_packets.min(remaining_packets)).unwrap_or(usize::MAX);
+        let requested = threads.get().min(packets);
+        if requested < 2 {
+            return None;
+        }
+        let workers = requested.min(thread::available_parallelism().ok()?.get());
+        if workers < 2 {
+            return None;
+        }
+        Some(Self {
+            scanner: decoder.packet_scanner()?,
+            workers,
+            packets_per_job: (packets / workers / JOBS_PER_THREAD).clamp(1, JOB_PACKETS),
+        })
+    }
+}
 
 /// Scans packets on scoped threads ahead of a decoder that advances over
 /// them in order, for [`Playback::extend_index_parallel`] and
@@ -199,28 +229,19 @@ struct ScanThread<'scope> {
     handle: thread::ScopedJoinHandle<'scope, ()>,
 }
 impl<'scope> ScanAhead<'scope> {
-    /// Start up to `threads` threads in `scope` scanning with clones of
-    /// `scanner`, for at most `reads` reads from `read` on. `None` when
-    /// fewer than two threads would have work or could start.
+    /// Start the planned workers for at most `reads` reads from `read` on,
+    /// including the table-end check. Fall back if fewer than two start.
     fn start(
         scope: &'scope thread::Scope<'scope, '_>,
-        scanner: &PacketScanner,
-        threads: NonZeroUsize,
+        plan: ScanPlan,
         read: PacketCursor,
         reads: u64,
     ) -> Option<Self> {
-        let queued = threads.get().saturating_mul(JOBS_PER_THREAD) as u64;
-        let job = (reads / queued).clamp(1, JOB_PACKETS);
-        let jobs = usize::try_from(reads.div_ceil(job)).unwrap_or(usize::MAX);
-        let wanted = threads.get().min(jobs);
-        if wanted < 2 {
-            return None;
-        }
-        let mut started = Vec::with_capacity(wanted);
-        for _ in 0..wanted {
+        let mut started = Vec::new();
+        for _ in 0..plan.workers {
             let (jobs, queue) = mpsc::channel::<Vec<Vec<u8>>>();
             let (done, results) = mpsc::channel();
-            let mut scanner = scanner.clone();
+            let mut scanner = plan.scanner.clone();
             let spawned = thread::Builder::new()
                 .name("apac-index".into())
                 .spawn_scoped(scope, move || {
@@ -246,7 +267,7 @@ impl<'scope> ScanAhead<'scope> {
             turn: 0,
             jobs: VecDeque::new(),
             ready: VecDeque::new(),
-            job: job as usize,
+            job: plan.packets_per_job,
             read,
             reads,
             stop: None,
@@ -611,29 +632,32 @@ impl<R: Source> Playback<R> {
     /// with small budgets when the decoding thread is idle. An error names
     /// the packet that failed; the index stays where it is.
     pub fn extend_index(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
-        self.extend(max_packets, None)
+        self.extend_index_parallel(max_packets, NonZeroUsize::MIN)
     }
     /// [`Playback::extend_index`] with up to `threads` threads scanning
     /// stereo, mono and multichannel packets ahead of the index, for the
     /// duration of the call. This thread reads the packets and advances the
     /// index over them in order, so the checkpoints, counts, result and any
     /// error equal those of `extend_index`; packets after a failing one may
-    /// have been read. HOA and composite streams, budgets too short to share
-    /// and a `threads` of 1 are scanned on this thread alone, as when no
-    /// thread can start.
+    /// have been read. Available parallelism and the remaining packets
+    /// limit the worker count. This thread scans HOA and composite streams
+    /// and handles calls with fewer than two usable workers.
     pub fn extend_index_parallel(
         &mut self,
         max_packets: u64,
         threads: NonZeroUsize,
     ) -> Result<bool, ReadError<Error>> {
-        let scanner = match self.decoder.packet_scanner() {
-            Some(scanner) if threads.get() > 1 && max_packets > 0 && !self.complete => scanner,
-            _ => return self.extend(max_packets, None),
-        };
+        if self.complete || max_packets == 0 {
+            return Ok(self.complete);
+        }
         resume_scanner(&mut self.scanner, &self.decoder, self.index.last())?;
         let start = self.scanner.as_ref().expect("scanner").1;
+        let remaining = self.media.track().packet_count - start.packet();
+        let Some(plan) = ScanPlan::new(&self.decoder, threads, max_packets, remaining) else {
+            return self.extend(max_packets, None);
+        };
         thread::scope(|scope| {
-            let mut ahead = ScanAhead::start(scope, &scanner, threads, start, max_packets);
+            let mut ahead = ScanAhead::start(scope, plan, start, max_packets);
             self.extend(max_packets, ahead.as_mut())
         })
     }
@@ -642,12 +666,8 @@ impl<R: Source> Playback<R> {
         max_packets: u64,
         mut ahead: Option<&mut ScanAhead<'_>>,
     ) -> Result<bool, ReadError<Error>> {
+        let (decoder, cursor) = self.scanner.as_mut().expect("scanner");
         for _ in 0..max_packets {
-            if self.complete {
-                break;
-            }
-            resume_scanner(&mut self.scanner, &self.decoder, self.index.last())?;
-            let (decoder, cursor) = self.scanner.as_mut().expect("scanner");
             if self.index.due(cursor.packet()) {
                 self.index.push(*cursor, decoder.checkpoint());
             }
@@ -799,7 +819,7 @@ impl<S: Source> Indexer<S> {
     /// whether the end of the packet table was reached, so that every packet
     /// was scanned and the end of the table checked.
     pub fn run(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
-        self.run_with(max_packets, None)
+        self.run_parallel(max_packets, NonZeroUsize::MIN)
     }
     /// [`Indexer::run`] with up to `threads` threads scanning stereo, mono
     /// and multichannel packets ahead, for the duration of the call, as
@@ -810,12 +830,15 @@ impl<S: Source> Indexer<S> {
         max_packets: u64,
         threads: NonZeroUsize,
     ) -> Result<bool, ReadError<Error>> {
-        let scanner = match self.decoder.packet_scanner() {
-            Some(scanner) if threads.get() > 1 && max_packets > 0 && !self.complete => scanner,
-            _ => return self.run_with(max_packets, None),
+        if self.complete || max_packets == 0 {
+            return Ok(self.complete);
+        }
+        let remaining = self.media.track().packet_count - self.cursor.packet();
+        let Some(plan) = ScanPlan::new(&self.decoder, threads, max_packets, remaining) else {
+            return self.run_with(max_packets, None);
         };
         thread::scope(|scope| {
-            let mut ahead = ScanAhead::start(scope, &scanner, threads, self.cursor, max_packets);
+            let mut ahead = ScanAhead::start(scope, plan, self.cursor, max_packets);
             self.run_with(max_packets, ahead.as_mut())
         })
     }
@@ -825,9 +848,6 @@ impl<S: Source> Indexer<S> {
         mut ahead: Option<&mut ScanAhead<'_>>,
     ) -> Result<bool, ReadError<Error>> {
         for _ in 0..max_packets {
-            if self.complete {
-                break;
-            }
             let index = self.cursor.packet();
             if index > self.last_checkpoint && index.is_multiple_of(self.interval) {
                 self.batch

@@ -193,7 +193,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     // The indexer thread scans a second handle to the input and sends what
     // it collected every 256 packets; the batches are merged between reads.
     let mut background = None;
-    if options.background {
+    if options.background && !playback.index_complete() {
         let mut indexer = playback.indexer(File::open(&options.input).map_err(source)?)?;
         let (batches, received) = mpsc::channel::<IndexBatch>();
         let threads = options.index_threads;

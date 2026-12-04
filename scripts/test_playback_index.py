@@ -77,3 +77,15 @@ class PlaybackIndexTests(unittest.TestCase):
         reopened = self.play(source, self.root / 'second.f32', index)
         self.assertEqual(reopened.returncode, 0, reopened.stderr)
         self.assertTrue(index.samefile(previous))
+
+    def test_complete_cache_skips_the_background_scan(self):
+        source = self.audio(96)
+        index = self.root / 'audio.index'
+        first = self.play(source, self.root / 'first.f32', index, '--background')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn('background indexer scanned 96 packets', first.stderr)
+        reopened = self.play(source, self.root / 'second.f32', index, '--background')
+        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+        self.assertIn('complete: true', reopened.stderr)
+        self.assertNotIn('background indexer scanned', reopened.stderr)
+        self.assertEqual((self.root / 'second.f32').read_bytes(), (self.root / 'first.f32').read_bytes())

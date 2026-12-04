@@ -1,13 +1,15 @@
 //! Saved checkpoints: [`Decoder::save_checkpoints`] encodes what stereo, mono
-//! and multichannel checkpoints hold (the DRC history and the scene graph)
-//! for a seek index kept between runs, and [`Decoder::load_checkpoints`]
-//! decodes them for the same stream.
+//! and multichannel checkpoints hold (the DRC history) for a seek index kept
+//! between runs, and [`Decoder::load_checkpoints`] decodes them for the same
+//! stream.
 //!
 //! The encoding is canonical: equal states give equal bytes. Each structure
 //! is destructured completely, so a new state field fails to compile here
 //! until the encoding carries it. Field lists, declarations and scene graphs
 //! that several checkpoints share are stored once: a declaration whose
-//! loudness metadata changes in every packet repeats only its sources.
+//! loudness metadata changes in every packet repeats only its sources. The
+//! decoder refuses stereo, mono and multichannel cookies that declare a
+//! scene graph, so their states never hold one and loading rejects one.
 use crate::prelude::*;
 use crate::{
     config::PositionSyntax,
@@ -33,8 +35,8 @@ const TRAILER: usize = 32;
 
 impl Decoder {
     /// Encode checkpoints of this decoder, or of its clones, to keep a seek
-    /// index between runs: the DRC history and scene graph that stereo, mono
-    /// and multichannel checkpoints hold. `None` for HOA and composite
+    /// index between runs: the DRC history that stereo, mono and
+    /// multichannel checkpoints hold. `None` for HOA and composite
     /// streams, for an empty list and for a checkpoint of another decoder.
     ///
     /// The bytes record this encoding's version, the `cac` and `bwe2`
@@ -132,6 +134,11 @@ impl Decoder {
         let field_lists = r.list(|r| r.list(read_field))?;
         let configurations = r.list(|r| read_configuration(r, &field_lists))?;
         let graphs = r.list(read_graph)?;
+        // Stereo, mono and multichannel cookies cannot declare a scene
+        // graph, so none of their states holds one.
+        if !graphs.is_empty() {
+            return Err(malformed("scene graph"));
+        }
         let checkpoints = r.list(|r| {
             let drc = DrcState {
                 channels: r.u64()?,

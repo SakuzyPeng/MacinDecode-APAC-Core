@@ -10,7 +10,7 @@ use crate::frame::{
 use crate::prelude::*;
 use crate::record::{ConfigField, DigestUnit, FieldValue};
 use crate::synthesis::{
-    Checkpoint, Decoder, StreamKind,
+    Checkpoint, Decoder, StreamKind, channel_tests,
     checkpoint_tests::{pcm, snapshot, streams},
     drc_tests,
 };
@@ -123,7 +123,7 @@ fn saved_checkpoints_restore_like_the_originals_in_a_later_decoder() {
 }
 
 #[test]
-fn shared_field_lists_declarations_and_scene_graphs_are_stored_once() {
+fn shared_field_lists_and_declarations_are_stored_once() {
     let (cookie, packets) = drc_stream();
     let mut decoder = Decoder::from_cookie(&cookie).unwrap();
     let checkpoints = checkpoints(&mut decoder, &packets);
@@ -175,7 +175,8 @@ fn field(name: &str, value: FieldValue) -> ConfigField {
         value,
     }
 }
-/// A state with every field present and every encodable value kind.
+/// A state with every encodable value kind and every field present that
+/// these streams hold: all but a scene graph.
 fn full_state(channels: u64) -> DrcState {
     let parameters = DrcParameters {
         coefficient_location: 1,
@@ -245,20 +246,7 @@ fn full_state(channels: u64) -> DrcState {
         previous_nodes: vec![node(12, Some(3)), node(-7, None)],
         previous_sequences: vec![vec![], vec![node(1, None)]],
         shared_syntax_used: true,
-        scene_graph: Some(SceneGraphState {
-            positions: vec![
-                PositionSyntax {
-                    parent_dynamic: true,
-                    range_dynamic: false,
-                    position_precision: 24,
-                    rotation_precision: 2,
-                    parent: 1,
-                    polar: true,
-                },
-                PositionSyntax::default(),
-            ],
-            history_sha256: "history".into(),
-        }),
+        scene_graph: None,
     }
 }
 
@@ -286,6 +274,79 @@ fn saved_drc_time_steps_obey_the_wire_range_in_every_sequence() {
                 );
             }
         }
+    }
+}
+
+/// Insert a valid one-position graph and check its decoder rejection.
+fn assert_cookie_rejects_scene_graph(cookie: &[u8]) {
+    let config = crate::config::Config::parse(cookie).unwrap();
+    let present = config.ancillary.scene_graph_present.unwrap();
+    assert!(!present.value);
+    let mut bits: Vec<bool> = (0..cookie.len() * 8)
+        .map(|i| (cookie[i / 8] >> (7 - i % 8)) & 1 == 1)
+        .collect();
+    bits[present.bit_offset] = true;
+    // Static parent and range, zero precisions, absolute parent and no
+    // coordinates, rotation or extensions.
+    let graph = concat!("000001", "00", "0000", "0000", "1", "0000", "000");
+    let at = present.bit_offset + 1;
+    bits.splice(at..at, graph.bytes().map(|bit| bit == b'1'));
+    let mut bytes: Vec<u8> = bits
+        .chunks(8)
+        .map(|byte| byte.iter().fold(0, |v, &bit| (v << 1) | u8::from(bit)))
+        .collect();
+    let size = u32::try_from(bytes.len()).unwrap();
+    bytes[..4].copy_from_slice(&size.to_be_bytes());
+    let config = crate::config::Config::parse(&bytes).unwrap();
+    assert!(config.is_complete());
+    let graph = config.ancillary.scene_graph.as_ref().unwrap();
+    assert_eq!(graph.positions, [PositionSyntax::default()]);
+    let Err(error) = Decoder::new(&config) else {
+        panic!("a declared scene graph decodes");
+    };
+    assert!(
+        error.message.contains("ancillary.scene_graph_present=true"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn every_discrete_layout_rejects_scene_graph_declarations() {
+    let mut channel_counts = Vec::new();
+    for fixture in channel_tests::fixtures() {
+        let cookie = channel_tests::bytes(&fixture["cookie"]);
+        let decoder = Decoder::from_cookie(&cookie).unwrap();
+        assert!(discrete(&decoder));
+        channel_counts.push(decoder.info().channel_count);
+        assert_cookie_rejects_scene_graph(&cookie);
+    }
+    channel_counts.sort_unstable();
+    channel_counts.dedup();
+    assert_eq!(channel_counts, [1, 2, 6, 8, 12, 16, 24]);
+    assert_cookie_rejects_scene_graph(&drc_tests::cookie());
+}
+
+#[test]
+fn saved_checkpoints_reject_scene_graphs() {
+    let mut decoder = Decoder::from_cookie(&drc_tests::cookie()).unwrap();
+    let initial = decoder.checkpoint();
+    for position_precision in [0, usize::MAX] {
+        decoder.drc.scene_graph = Some(SceneGraphState {
+            positions: vec![PositionSyntax {
+                position_precision,
+                ..PositionSyntax::default()
+            }],
+            history_sha256: "0".repeat(64),
+        });
+        let saved = decoder
+            .save_checkpoints([&initial, &decoder.checkpoint()])
+            .unwrap();
+        reject(
+            &decoder,
+            &saved,
+            "saved checkpoints are malformed: scene graph",
+        );
     }
 }
 
@@ -364,7 +425,7 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
     let header = &body[..80];
     let channels = decoder.drc.channels;
     // No field list, declaration or scene graph, then one checkpoint.
-    let checkpoint = |channels: u64, configuration: u32, flag: u8| {
+    let checkpoint = |channels: u64, configuration: u32, flag: u8, graph: u32| {
         let mut bytes = header.to_vec();
         bytes.extend([0; 12]);
         bytes.extend(1u32.to_le_bytes());
@@ -372,7 +433,7 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
         bytes.extend(configuration.to_le_bytes());
         bytes.extend([0; 8]);
         bytes.push(flag);
-        bytes.extend([0; 4]);
+        bytes.extend(graph.to_le_bytes());
         reseal(bytes)
     };
     let malformed = |what: &str| format!("saved checkpoints are malformed: {what}");
@@ -382,24 +443,34 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
     let mut empty = header.to_vec();
     empty.extend([0; 16]);
     reject(&decoder, &reseal(empty), &malformed("no checkpoint"));
+    // The table count alone rules out this state, even when the body ends there.
+    let mut graph_table = header.to_vec();
+    graph_table.extend([0; 8]); // empty field lists and configurations
+    graph_table.extend(1u32.to_le_bytes());
+    reject(&decoder, &reseal(graph_table), &malformed("scene graph"));
     assert_eq!(
         decoder
-            .load_checkpoints(&checkpoint(channels, 0, 1))
+            .load_checkpoints(&checkpoint(channels, 0, 1, 0))
             .unwrap()
             .len(),
         1
     );
     reject(
         &decoder,
-        &checkpoint(channels, 1, 1),
+        &checkpoint(channels, 1, 1, 0),
         &malformed("reference"),
     );
     reject(
         &decoder,
-        &checkpoint(channels + 1, 0, 1),
+        &checkpoint(channels, 0, 1, 1),
+        &malformed("reference"),
+    );
+    reject(
+        &decoder,
+        &checkpoint(channels + 1, 0, 1, 0),
         &malformed("channel count"),
     );
-    reject(&decoder, &checkpoint(channels, 0, 2), &malformed("flag"));
+    reject(&decoder, &checkpoint(channels, 0, 2, 0), &malformed("flag"));
     // Whatever a byte becomes, loading returns rather than panics.
     for at in (0..body.len()).step_by(body.len() / 600 + 1) {
         for value in [0, 1, 0x7f, 0xff] {

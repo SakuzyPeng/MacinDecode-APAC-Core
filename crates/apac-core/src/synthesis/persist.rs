@@ -1,13 +1,15 @@
 //! Saved checkpoints: [`Decoder::save_checkpoints`] encodes what stereo, mono
-//! and multichannel checkpoints hold (the DRC history and the scene graph)
-//! for a seek index kept between runs, and [`Decoder::load_checkpoints`]
-//! decodes them for the same stream.
+//! and multichannel checkpoints hold (the DRC history) for a seek index kept
+//! between runs, and [`Decoder::load_checkpoints`] decodes them for the same
+//! stream.
 //!
 //! The encoding is canonical: equal states give equal bytes. Each structure
 //! is destructured completely, so a new state field fails to compile here
-//! until the encoding carries it. Field lists, declarations and scene graphs
-//! that several checkpoints share are stored once: a declaration whose
-//! loudness metadata changes in every packet repeats only its sources.
+//! until the encoding carries it. Shared field lists and declarations are
+//! stored once, so a declaration whose loudness metadata changes in every
+//! packet repeats only its sources. Discrete-channel cookies cannot declare
+//! a scene graph. The version 1 encoding keeps a zero scene graph table
+//! count and a zero graph reference in every checkpoint.
 use crate::prelude::*;
 use crate::{
     config::PositionSyntax,
@@ -33,8 +35,8 @@ const TRAILER: usize = 32;
 
 impl Decoder {
     /// Encode checkpoints of this decoder, or of its clones, to keep a seek
-    /// index between runs: the DRC history and scene graph that stereo, mono
-    /// and multichannel checkpoints hold. `None` for HOA and composite
+    /// index between runs: the DRC history that stereo, mono and
+    /// multichannel checkpoints hold. `None` for HOA and composite
     /// streams, for an empty list and for a checkpoint of another decoder.
     ///
     /// The bytes record this encoding's version, the `cac` and `bwe2`
@@ -131,7 +133,9 @@ impl Decoder {
         }
         let field_lists = r.list(|r| r.list(read_field))?;
         let configurations = r.list(|r| read_configuration(r, &field_lists))?;
-        let graphs = r.list(read_graph)?;
+        if r.u32()? != 0 {
+            return Err(malformed("scene graph"));
+        }
         let checkpoints = r.list(|r| {
             let drc = DrcState {
                 channels: r.u64()?,
@@ -139,7 +143,7 @@ impl Decoder {
                 previous_nodes: r.list(read_node)?,
                 previous_sequences: r.list(|r| r.list(read_node))?,
                 shared_syntax_used: r.bool()?,
-                scene_graph: reference(r, &graphs)?,
+                scene_graph: reference(r, &[])?,
             };
             if drc.channels != channels {
                 return Err(malformed("channel count"));
@@ -635,19 +639,4 @@ fn write_graph(w: &mut Writer, graph: &SceneGraphState) -> Option<()> {
         Some(())
     })?;
     w.str(history_sha256)
-}
-fn read_graph(r: &mut Reader<'_>) -> Result<SceneGraphState> {
-    Ok(SceneGraphState {
-        positions: r.list(|r| {
-            Ok(PositionSyntax {
-                parent_dynamic: r.bool()?,
-                range_dynamic: r.bool()?,
-                position_precision: r.usize()?,
-                rotation_precision: r.usize()?,
-                parent: r.usize()?,
-                polar: r.bool()?,
-            })
-        })?,
-        history_sha256: r.str()?,
-    })
 }

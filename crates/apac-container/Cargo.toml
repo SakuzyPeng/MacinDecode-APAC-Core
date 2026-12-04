@@ -9,10 +9,16 @@ description = "APAC CAF/MP4 input and streaming Float32 WAV/RF64/CAF output"
 apac-core.workspace = true
 sha2.workspace = true
 
+[build-dependencies]
+# Hashes the decoder sources, data and locked dependencies for saved indexes.
+sha2.workspace = true
+
 [dev-dependencies]
 # Reader tests decode CAC fixtures; BWE2 tests require an explicit feature.
 apac-core = { workspace = true, features = ["cac"] }
+same-file = "1"
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

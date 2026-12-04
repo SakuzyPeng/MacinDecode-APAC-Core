@@ -12,13 +12,19 @@ use std::{
 pub(crate) struct Shared {
     state: Rc<RefCell<(Vec<u8>, u64)>>,
     position: u64,
+    reports_revision: bool,
 }
 impl Shared {
     pub(crate) fn new(bytes: &[u8]) -> Self {
         Self {
             state: Rc::new(RefCell::new((bytes.to_vec(), 0))),
             position: 0,
+            reports_revision: true,
         }
+    }
+    pub(crate) fn without_revision(mut self) -> Self {
+        self.reports_revision = false;
+        self
     }
     /// Overwrite (or extend) the bytes at `offset`.
     pub(crate) fn change(&self, offset: u64, bytes: &[u8]) {
@@ -79,8 +85,8 @@ impl Source for Shared {
         Ok(self.state.borrow().0.len() as u64)
     }
     fn revision(&mut self) -> io::Result<Option<SystemTime>> {
-        Ok(Some(
-            SystemTime::UNIX_EPOCH + Duration::from_secs(self.state.borrow().1),
-        ))
+        Ok(self
+            .reports_revision
+            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs(self.state.borrow().1)))
     }
 }

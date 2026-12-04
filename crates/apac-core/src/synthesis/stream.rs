@@ -1,7 +1,14 @@
 //! Atomic multi-component synthesis using the unchanged per-output transforms.
 // `Decoder::packet_scanner` and `Decoder::advance_scanned` live beside the
-// decoder in synthesis/scan.rs. The decoder's own source is a pinned
-// zero-equivalence consumer, so their module is declared here instead.
+// decoder in synthesis/scan.rs, and `Decoder::save_checkpoints` and
+// `Decoder::load_checkpoints` in synthesis/persist.rs. The decoder's own
+// source is a pinned zero-equivalence consumer, so their modules are
+// declared here instead.
+#[path = "persist.rs"]
+mod persist;
+#[cfg(test)]
+#[path = "persist_tests.rs"]
+mod persist_tests;
 #[path = "scan.rs"]
 mod scan;
 use super::{ChannelState, FrameInfo};

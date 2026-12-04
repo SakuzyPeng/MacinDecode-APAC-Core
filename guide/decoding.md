@@ -226,14 +226,26 @@ for batch in received.try_iter() {
     playback.merge_index(batch)?;
 }
 ```
+- **保存与加载索引**：立体声、单声道和多声道流的索引可以保存下来，下次打开同一文件时校验后直接加载，不必重新扫描。保存前，在索引器所在的线程上调用 `indexer.input_digest()`：它读取整个输入，算出 SHA-256（`InputDigest`）。对有修改标记的源，复用摘要和保存索引时都会核对打开时的长度与修改标记。对没有修改标记的源，每次取摘要和保存索引都会重算 SHA-256。然后在解码线程调用 `playback.save_index(&digest)` 得到字节。完整和部分索引都能保存，同样的索引总得到同样的字节，写到哪里、何时写由播放器决定。再次打开时，新建索引器调用 `indexer.load_index(&bytes)`，再照常 `take_batch()` 并在解码线程 `merge_index`：加载的批次替换播放的索引（索引已完整时除外），采用保存时的间隔，超过 `max_checkpoints` 时照常稀疏化；加载索引的索引器从最后一个检查点继续。此前启动的索引器如果缺少新间隔所需的检查点，整批会被拒绝，此时可从播放对象新建索引器继续。加载依次检查：整份字节的 SHA-256（`saved index is damaged`）、格式（`saved index uses another format`）、构建标识（`saved index was written by another decoder build`）、长度和包数，以及输入的 SHA-256（`saved index belongs to another input`）；然后检查 cookie 摘要、`cac`／`bwe2` 特性和每个检查点的编码，第一个检查点必须是初始状态。构建标识是解码相关源码、数据表、锁定依赖和目标平台的摘要，所以代码或表一变，旧索引就不再接受，重新扫描即可；BWE2 构建保存的索引不会让无 BWE2 的构建跳过本应返回 `bwe2-unavailable` 的扫描。被拒绝的索引不改变索引器和播放的状态。这些检查防损坏、防过期、防换构建，不防有意伪造：通过全部检查的伪造索引不会破坏内存安全，但 seek 后的输出可能出错，所以索引应放在播放器自己的目录里。加载的开销主要是读一遍文件并计算 SHA-256；`InputDigest::sha256()` 也可以用来给索引文件命名，改名后的同一文件仍能找到它。HOA 和组合流的保存与加载以 `saved indexes cover stereo, mono and multichannel streams only` 拒绝。
+
+```rust
+// 索引器所在的线程：
+let input = indexer.input_digest()?; // 读一遍文件；保存时也要用
+if let Ok(saved) = std::fs::read(&index_path) {
+    indexer.load_index(&saved)?; // 不符时返回错误，索引器不变
+}
+// 解码线程：照常 merge_index(indexer.take_batch())；索引建好或扩展后：
+std::fs::write(&index_path, playback.save_index(&input)?)?;
+```
 - **错误**：解码失败时，播放停在失败的包上：错误带包序号，位置不变，重试会得到相同的错误。这里不跳包、不猜测状态，所以该包之后的位置无法到达，之前的位置仍可 seek。读源错误同样不移动位置，来源恢复后可以重试。
 
-`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
+`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。`--index-file PATH` 在 seek 前从 PATH 加载保存的索引（文件存在且与输入和构建相符时），索引建好或扩展后再保存回去，并打印加载、摘要和保存的耗时。索引路径必须与输入和 PCM 输出指向不同的文件。示例在索引的同一目录独占创建临时文件，写好后原子替换索引。HOA 和组合流不保存。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
 
 ```sh
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --start 480000 --frames 8192
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --background
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --index-threads 8 --start 480000 --frames 8192
+cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --index-threads 8 --index-file input.index --start 480000 --frames 8192
 ```
 
 ### 播放性能
@@ -253,6 +265,7 @@ cargo run --release -p apac-container --example playback -- input.m4a output.f32
 - 约 192 万次读块中有 60 次超过该采样率下 1024 帧的时长。因此不要在音频回调里直接解码：在工作线程解码，通过缓冲向回调供数。
 - 真实码流的状态扫描仍要完成熵解码、反量化和 TNS／BWE2 等数值运算，只省去合成，所以建索引只比完整解码快约 1.5–2.5 倍。4–11 分钟的曲目完整建索引约需 2–7 s，34.7 分钟的 24 ch 曲目约需 27.5 s；没有索引时首次定位到后段的耗时与之相当（后者约 32 s）。长曲目应在开始播放时就用 `Indexer` 在后台建索引，并在索引覆盖前提示定位较慢。
 - 离散声道流可以用 `extend_index_parallel`／`Indexer::run_parallel` 把这部分分到多个线程上（这一项不在上述 M4 Pro 测试内）。在 4 vCPU 云端 Linux 虚拟机（Intel Xeon 2.1 GHz）上，合成的高码率测试流（启用 TNS 和 CAC，每包约 1.4–8 KB）用 4 个线程建索引，24 ch 约为单线程的 3.3–3.9 倍，12 ch 约 2.7–2.9 倍。收益取决于每包可并行的计算量：包只有数十字节的夹具流主要耗在按序完成的部分，12–24 ch 约 1.3–1.6 倍，单声道和立体声没有收益；HOA 不变。
+- 保存的索引（`save_index`／`load_index`，同样不在上述 M4 Pro 测试内）：加载要读一遍文件算 SHA-256，再走一遍包表，开销随文件大小线性增长，与码流复杂度无关。在同一台虚拟机上，64 s、23 MB 的 24 ch 测试流加载约 25 ms，其中 SHA-256 约 23 ms（约 1 GB/s）；同一条流建索引单线程约 1.6 s，4 线程约 0.49 s。索引文件很小：没有 DRC 声明的流每个检查点约 25 字节；带 DRC 声明的流另存每份不同的声明，夹具流每份约 7.5 KB，共享的字段列表只存一次。
 
 这些数字绑定上述平台、版本和素材，不构成其他平台的运行验收。
 

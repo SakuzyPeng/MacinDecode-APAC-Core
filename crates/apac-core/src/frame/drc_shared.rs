@@ -153,7 +153,7 @@ pub(super) fn parameters(
         } else {
             default_delta(rate)
         };
-        if !(1..=2048).contains(&dt) {
+        if !DrcParameters::TIME_DELTA_MIN_RANGE.contains(&dt) {
             return Err("DRC time step exceeds its 11-bit syntax".into());
         }
         let parameters = DrcParameters {

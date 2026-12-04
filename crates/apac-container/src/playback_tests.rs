@@ -30,7 +30,7 @@ fn bits(pcm: &[f32]) -> Vec<u32> {
     pcm.iter().map(|v| v.to_bits()).collect()
 }
 /// Up to `limit` frames from the playback position, as bits.
-fn take<R: Source>(playback: &mut Playback<R>, limit: u64) -> Vec<u32> {
+pub(super) fn take<R: Source>(playback: &mut Playback<R>, limit: u64) -> Vec<u32> {
     let channels = playback.decoder().info().channel_count as usize;
     let mut pcm = vec![0f32; 1024 * channels];
     let mut out = vec![];
@@ -48,19 +48,19 @@ fn take<R: Source>(playback: &mut Playback<R>, limit: u64) -> Vec<u32> {
     out
 }
 
-struct Input {
-    name: String,
-    kind: StreamKind,
-    file: Vec<u8>,
-    channels: usize,
-    reference: Vec<u32>,
+pub(super) struct Input {
+    pub(super) name: String,
+    pub(super) kind: StreamKind,
+    pub(super) file: Vec<u8>,
+    pub(super) channels: usize,
+    pub(super) reference: Vec<u32>,
 }
 impl Input {
-    fn frames(&self) -> u64 {
+    pub(super) fn frames(&self) -> u64 {
         (self.reference.len() / self.channels) as u64
     }
     /// Up to `frames` reference frames from `start`.
-    fn slice(&self, start: u64, frames: u64) -> Vec<u32> {
+    pub(super) fn slice(&self, start: u64, frames: u64) -> Vec<u32> {
         let end = start.saturating_add(frames).min(self.frames());
         self.reference[start as usize * self.channels..end as usize * self.channels].to_vec()
     }
@@ -79,7 +79,7 @@ fn lengthened(stream: &Stream, count: usize) -> Option<Vec<Vec<u8>>> {
 }
 /// Every fixture stream lengthened to `count` packets, as CAF and as MP4
 /// (rotating through the layouts), with the verified readers' PCM.
-fn inputs(count: usize) -> Vec<Input> {
+pub(super) fn inputs(count: usize) -> Vec<Input> {
     let mut out = vec![];
     for (i, stream) in streams().iter().enumerate() {
         let Some(packets) = lengthened(stream, count) else {
@@ -113,7 +113,7 @@ fn inputs(count: usize) -> Vec<Input> {
     }
     out
 }
-fn open(input: &Input, options: PlaybackOptions) -> Playback<Shared> {
+pub(super) fn open(input: &Input, options: PlaybackOptions) -> Playback<Shared> {
     let media = Media::open(Shared::new(&input.file)).unwrap();
     Playback::open_with(media, options).unwrap()
 }
@@ -576,7 +576,11 @@ fn requests_outside_the_stream_are_rejected_and_playback_is_send() {
 }
 
 /// Run `indexer` to the end in steps of `step` packets, merging each batch.
-fn index_in_steps<S: Source>(playback: &mut Playback<Shared>, indexer: &mut Indexer<S>, step: u64) {
+pub(super) fn index_in_steps<S: Source>(
+    playback: &mut Playback<Shared>,
+    indexer: &mut Indexer<S>,
+    step: u64,
+) {
     let mut calls = 0;
     loop {
         let done = indexer.run(step).unwrap();
@@ -592,7 +596,11 @@ fn index_in_steps<S: Source>(playback: &mut Playback<Shared>, indexer: &mut Inde
 
 /// Seeks after a complete index advance less than one interval and decode
 /// at most two packets, and return the reference PCM.
-fn assert_bounded_seeks<R: Source>(playback: &mut Playback<R>, input: &Input, name: &str) {
+pub(super) fn assert_bounded_seeks<R: Source>(
+    playback: &mut Playback<R>,
+    input: &Input,
+    name: &str,
+) {
     let frames = input.frames();
     let mut pcm = vec![0f32; 1024 * input.channels];
     for target in (0..frames).step_by(1237).chain([frames - 1, 77, 40000]) {
@@ -1089,7 +1097,7 @@ fn thread_counts(input: &Input) -> (&'static [usize], &'static [u64]) {
 }
 /// Everything indexing changes: the checkpoints, where the next scan
 /// continues and in which state, and the counts.
-fn index_state<R: Source>(playback: &Playback<R>) -> String {
+pub(super) fn index_state<R: Source>(playback: &Playback<R>) -> String {
     format!(
         "{:?} {} {:?} {:?} {}",
         playback.index.entries,

@@ -87,10 +87,12 @@ jobs:
           cargo test --locked -p mapac --target "$BUILD_TARGET" --no-default-features --test frame_parser
           cargo test --locked -p mapac --target "$BUILD_TARGET" --no-default-features --features cac --test frame_parser
 
-      - name: Test PCM container exports
+      - name: Test PCM container exports and playback indexes
         run: |
           cargo build --locked --package mapac --bin mapac --target "$BUILD_TARGET"
           MAPAC_BINARY="$PWD/target/$BUILD_TARGET/debug/mapac" python -B -m unittest discover -s scripts -p 'test_pcm_output.py' -v
+          cargo build --locked -p apac-container --example playback --target "$BUILD_TARGET"
+          PLAYBACK_EXAMPLE="$PWD/target/$BUILD_TARGET/debug/examples/playback" python -B -m unittest discover -s scripts -p 'test_playback_index.py' -v
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --target "$BUILD_TARGET" -- -D warnings
@@ -186,11 +188,14 @@ jobs:
       - name: Build release executable
         run: cargo build --locked --release --package mapac --package apac-research --bin mapac --example layout_presence --target "$BUILD_TARGET"
 
-      - name: Test PCM container exports
+      - name: Test PCM container exports and playback indexes
         run: |
           binary="target/$BUILD_TARGET/release/mapac"
-          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          playback="target/$BUILD_TARGET/release/examples/playback"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; playback+=.exe; fi
           MAPAC_BINARY="$binary" python -B -m unittest discover -s scripts -p 'test_pcm_output.py' -v
+          cargo build --locked --release -p apac-container --example playback --target "$BUILD_TARGET"
+          PLAYBACK_EXAMPLE="$playback" python -B -m unittest discover -s scripts -p 'test_playback_index.py' -v
 
       - name: Test workspace
         run: cargo test --locked --release -p apac-core -p apac-container -p apac-research -p apac-cac -p apac-no-std-example -p apac-bwe2 --target "$BUILD_TARGET" --no-fail-fast

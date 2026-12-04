@@ -7,6 +7,7 @@
 //! cargo run -p apac-container --example playback -- input.caf output.f32 --index --start 480000 --frames 8192
 //! cargo run -p apac-container --example playback -- input.m4a output.f32 --background
 //! cargo run -p apac-container --example playback -- input.caf output.f32 --index --index-threads 8
+//! cargo run -p apac-container --example playback -- input.m4a output.f32 --index --index-file input.index
 //! ```
 //!
 //! `--start` and `--frames` select valid-audio frames (priming excluded);
@@ -14,20 +15,26 @@
 //! builds it on a second thread with an `Indexer` while decoding, merging
 //! its batches between reads. `--index-threads N` lets either scan stereo,
 //! mono and multichannel streams on N threads (`extend_index_parallel`,
-//! `run_parallel`); the index and the output stay the same. The output file
-//! must not exist yet. The PCM equals what `mapac decode-sq` and the
-//! `decode_file` example write for the same range. Timings and counts go to
-//! stderr.
-use apac_container::{Error, IndexBatch, Media, Playback, ReadError};
+//! `run_parallel`); the index and the output stay the same.
+//! `--index-file PATH` loads a saved index from PATH before seeking, when
+//! there is one that fits this input and build (`Indexer::load_index`),
+//! and saves the index there at the end when it was built or extended
+//! (`Playback::save_index`); HOA and composite streams are not saved.
+//! The output file must not exist yet. The PCM equals what
+//! `mapac decode-sq` and the `decode_file` example write for the same
+//! range. Timings and counts go to stderr.
+use apac_container::{Error, IndexBatch, InputDigest, Media, Playback, ReadError};
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::{self, BufWriter, ErrorKind, Write},
     num::NonZeroUsize,
+    path::Path,
     process::ExitCode,
     sync::mpsc,
     thread,
     time::Instant,
 };
+use tempfile::NamedTempFile;
 
 struct Options {
     input: String,
@@ -35,13 +42,14 @@ struct Options {
     index: bool,
     background: bool,
     index_threads: NonZeroUsize,
+    index_file: Option<String>,
     start: u64,
     frames: Option<u64>,
 }
 
 fn options() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--index] [--background] [--index-threads N] [--start N] [--frames N]";
+    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--index] [--background] [--index-threads N] [--index-file PATH] [--start N] [--frames N]";
     let input = args.next().ok_or(usage)?;
     let output = args.next().ok_or(usage)?;
     let mut options = Options {
@@ -50,6 +58,7 @@ fn options() -> Result<Options, String> {
         index: false,
         background: false,
         index_threads: NonZeroUsize::MIN,
+        index_file: None,
         start: 0,
         frames: None,
     };
@@ -69,12 +78,49 @@ fn options() -> Result<Options, String> {
                     .parse()
                     .map_err(|_| format!("{arg}: not a positive thread count: {value}"))?;
             }
+            "--index-file" => options.index_file = Some(value()?),
             "--start" => options.start = frames(value()?)?,
             "--frames" => options.frames = Some(frames(value()?)?),
             _ => return Err(usage.into()),
         }
     }
     Ok(options)
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn check_index_path(index: &Path, options: &Options) -> io::Result<()> {
+    for audio in [Path::new(&options.input), Path::new(&options.output)] {
+        let same = match same_file::is_same_file(index, audio) {
+            Ok(same) => same,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // The PCM and index may both be new names in the same directory.
+                index.file_name() == audio.file_name()
+                    && same_file::is_same_file(parent(index), parent(audio))?
+            }
+            Err(e) => return Err(e),
+        };
+        if same {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "index file must differ from the input and PCM output",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_index(path: &Path, bytes: &[u8], options: &Options) -> io::Result<()> {
+    let mut temporary = NamedTempFile::new_in(parent(path))?;
+    temporary.write_all(bytes)?;
+    // The PCM now exists, including aliases that only resolve after creation.
+    check_index_path(path, options)?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 fn run(options: &Options) -> Result<(), ReadError<Error>> {
@@ -93,6 +139,46 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
         playback.frames(),
         timer.elapsed().as_secs_f64() * 1e3
     );
+    // The input digest, once an indexer has read it.
+    let mut digest = None;
+    let index_file = options.index_file.as_deref().filter(|_| {
+        matches!(
+            info.kind,
+            apac_core::StreamKind::Stereo | apac_core::StreamKind::Channels
+        )
+    });
+    if let Some(path) = index_file {
+        check_index_path(Path::new(path), options).map_err(source)?;
+        match std::fs::read(path) {
+            Ok(saved) => {
+                let timer = Instant::now();
+                let mut indexer = playback.indexer(File::open(&options.input).map_err(source)?)?;
+                let loaded = indexer.input_digest().and_then(|input| {
+                    digest = Some((input, timer.elapsed()));
+                    indexer.load_index(&saved)
+                });
+                match loaded {
+                    Ok(complete) => {
+                        let batch = indexer.take_batch();
+                        let checkpoints = batch.len();
+                        playback.merge_index(batch)?;
+                        eprintln!(
+                            "loaded {checkpoints} checkpoints every {} packets (complete: {complete}) from {path} in {:.1} ms, {:.1} ms of it for the input digest",
+                            playback.checkpoint_interval(),
+                            timer.elapsed().as_secs_f64() * 1e3,
+                            digest.as_ref().map_or(0., |(_, t)| t.as_secs_f64() * 1e3)
+                        );
+                    }
+                    Err(error) => eprintln!("saved index {path} not used: {error}"),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(source(error)),
+        }
+    }
+    let index_state =
+        |p: &Playback<File>| (p.checkpoints(), p.checkpoint_interval(), p.index_complete());
+    let initial_index = index_state(&playback);
     if options.index {
         let timer = Instant::now();
         playback.extend_index_parallel(u64::MAX, options.index_threads)?;
@@ -107,7 +193,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     // The indexer thread scans a second handle to the input and sends what
     // it collected every 256 packets; the batches are merged between reads.
     let mut background = None;
-    if options.background {
+    if options.background && !playback.index_complete() {
         let mut indexer = playback.indexer(File::open(&options.input).map_err(source)?)?;
         let (batches, received) = mpsc::channel::<IndexBatch>();
         let threads = options.index_threads;
@@ -173,6 +259,31 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
             playback.checkpoints(),
             playback.checkpoint_interval()
         );
+    }
+    if let Some(path) = index_file
+        && index_state(&playback) != initial_index
+    {
+        let timer = Instant::now();
+        let input: InputDigest = match digest {
+            Some((input, _)) => input,
+            None => playback
+                .indexer(File::open(&options.input).map_err(source)?)?
+                .input_digest()?,
+        };
+        match playback.save_index(&input) {
+            Ok(saved) => {
+                write_index(Path::new(path), &saved, options).map_err(source)?;
+                eprintln!(
+                    "saved {} checkpoints every {} packets (complete: {}, {} bytes) to {path} in {:.1} ms",
+                    playback.checkpoints(),
+                    playback.checkpoint_interval(),
+                    playback.index_complete(),
+                    saved.len(),
+                    timer.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Err(error) => eprintln!("index not saved: {error}"),
+        }
     }
     let stats = playback.stats();
     eprintln!(

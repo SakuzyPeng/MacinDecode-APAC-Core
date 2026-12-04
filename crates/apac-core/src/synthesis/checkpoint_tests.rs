@@ -10,7 +10,7 @@ fn bytes(v: &Value) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
 }
-fn snapshot(d: &Decoder) -> (String, Vec<Vec<u64>>) {
+pub(super) fn snapshot(d: &Decoder) -> (String, Vec<Vec<u64>>) {
     (
         d.metadata_sha256(),
         d.channels
@@ -19,13 +19,13 @@ fn snapshot(d: &Decoder) -> (String, Vec<Vec<u64>>) {
             .collect(),
     )
 }
-fn pcm(v: Vec<f32>) -> Vec<u32> {
+pub(super) fn pcm(v: Vec<f32>) -> Vec<u32> {
     v.into_iter().map(f32::to_bits).collect()
 }
 /// Packet sequences that decode in order: channel, layout and HOA state
 /// fixtures, the HOA access vectors and a sample of the shared-configuration
 /// (composite) fixtures.
-fn streams() -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
+pub(super) fn streams() -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
     let mut out = vec![];
     for (label, text, step) in [
         (

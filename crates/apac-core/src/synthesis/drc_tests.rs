@@ -74,7 +74,7 @@ fn header(w: &mut Wire, value: u64, full: bool, profile: u64) {
     }
     metadata(w, value);
 }
-fn cookie() -> Vec<u8> {
+pub(super) fn cookie() -> Vec<u8> {
     let mut w = Wire::default();
     w.fields(&[
         (0, 32),
@@ -132,7 +132,7 @@ fn core(w: &mut Wire, present: bool) {
     );
     w.fields(&[(0, 1), (0, 2), (0, 6), (160, 8), (0, 4)]);
 }
-fn packet(
+pub(super) fn packet(
     present: bool,
     update: Option<(u64, bool, u64)>,
     inner: Option<&[u8]>,
@@ -166,10 +166,10 @@ fn packet(
     w.align();
     w.0
 }
-fn value(d: &Decoder) -> Value {
+pub(super) fn value(d: &Decoder) -> Value {
     serde_json::to_value(&d.drc.configuration).unwrap()
 }
-fn loudness(d: &Decoder) -> u64 {
+pub(super) fn loudness(d: &Decoder) -> u64 {
     d.drc
         .configuration
         .as_ref()

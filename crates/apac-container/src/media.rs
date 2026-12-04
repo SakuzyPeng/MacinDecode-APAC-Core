@@ -1,6 +1,7 @@
 //! Random-access container input for playback: opening reads metadata only,
 //! and packets are read through cursors that can be saved and restored.
 use crate::{Chunk, Error, OpenMode, Result, Source, Track, caf, mp4, read_at};
+use sha2::{Digest, Sha256};
 use std::io::{self, SeekFrom};
 
 /// Where the next packet of a [`Media`] input is read.
@@ -129,6 +130,37 @@ impl<R: Source> Media<R> {
             e
         })?;
         self.track.max_packet_bytes = self.track.max_packet_bytes.max(range.bytes as u32);
+        Ok(())
+    }
+    /// SHA-256 of the whole input, read in 1 MiB blocks. Rejected when the
+    /// length or revision no longer matches the input as opened.
+    pub(crate) fn sha256(&mut self) -> Result<[u8; 32]> {
+        let bytes = self.track.file_bytes;
+        let mut hash = Sha256::new();
+        let mut block = vec![0; 1 << 20];
+        let mut offset = 0;
+        while offset < bytes {
+            let n = usize::try_from(bytes - offset).map_or(block.len(), |n| n.min(block.len()));
+            read_at(
+                &mut self.file,
+                "input digest",
+                b"file",
+                offset,
+                &mut block[..n],
+            )?;
+            hash.update(&block[..n]);
+            offset += n as u64;
+        }
+        self.check_digest_source()?;
+        Ok(hash.finalize().into())
+    }
+    /// Verify the input metadata recorded when the container was opened.
+    pub(crate) fn check_digest_source(&mut self) -> Result<()> {
+        if self.file.length()? != self.track.file_bytes
+            || self.file.revision()? != self.track.revision
+        {
+            return Err(Error::new("input digest", "input changed during reading"));
+        }
         Ok(())
     }
     /// Check the remaining table entries and their data bounds, including

@@ -239,7 +239,7 @@ std::fs::write(&index_path, playback.save_index(&input)?)?;
 ```
 - **错误**：解码失败时，播放停在失败的包上：错误带包序号，位置不变，重试会得到相同的错误。这里不跳包、不猜测状态，所以该包之后的位置无法到达，之前的位置仍可 seek。读源错误同样不移动位置，来源恢复后可以重试。
 
-`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。`--index-file PATH` 在 seek 前从 PATH 加载保存的索引（文件存在且与输入和构建相符时），索引建好或扩展后再保存回去，并打印加载、摘要和保存的耗时；HOA 和组合流不保存。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
+`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。`--index-file PATH` 在 seek 前从 PATH 加载保存的索引（文件存在且与输入和构建相符时），索引建好或扩展后再保存回去，并打印加载、摘要和保存的耗时。索引路径必须与输入和 PCM 输出指向不同的文件。示例在索引的同一目录独占创建临时文件，写好后原子替换索引。HOA 和组合流不保存。输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
 
 ```sh
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --start 480000 --frames 8192

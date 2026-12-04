@@ -26,13 +26,15 @@
 use apac_container::{Error, IndexBatch, InputDigest, Media, Playback, ReadError};
 use std::{
     fs::File,
-    io::{BufWriter, ErrorKind, Write},
+    io::{self, BufWriter, ErrorKind, Write},
     num::NonZeroUsize,
+    path::Path,
     process::ExitCode,
     sync::mpsc,
     thread,
     time::Instant,
 };
+use tempfile::NamedTempFile;
 
 struct Options {
     input: String,
@@ -85,6 +87,42 @@ fn options() -> Result<Options, String> {
     Ok(options)
 }
 
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn check_index_path(index: &Path, options: &Options) -> io::Result<()> {
+    for audio in [Path::new(&options.input), Path::new(&options.output)] {
+        let same = match same_file::is_same_file(index, audio) {
+            Ok(same) => same,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // The PCM and index may both be new names in the same directory.
+                index.file_name() == audio.file_name()
+                    && same_file::is_same_file(parent(index), parent(audio))?
+            }
+            Err(e) => return Err(e),
+        };
+        if same {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "index file must differ from the input and PCM output",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_index(path: &Path, bytes: &[u8], options: &Options) -> io::Result<()> {
+    let mut temporary = NamedTempFile::new_in(parent(path))?;
+    temporary.write_all(bytes)?;
+    // The PCM now exists, including aliases that only resolve after creation.
+    check_index_path(path, options)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
 fn run(options: &Options) -> Result<(), ReadError<Error>> {
     let source = |e: std::io::Error| ReadError::Source(Error::from(e));
     let timer = Instant::now();
@@ -105,6 +143,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     let mut digest = None;
     let mut loaded_complete = false;
     if let Some(path) = &options.index_file {
+        check_index_path(Path::new(path), options).map_err(source)?;
         match std::fs::read(path) {
             Ok(saved) => {
                 let timer = Instant::now();
@@ -227,9 +266,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
         };
         match playback.save_index(&input) {
             Ok(saved) => {
-                let temporary = format!("{path}.tmp");
-                std::fs::write(&temporary, &saved).map_err(source)?;
-                std::fs::rename(&temporary, path).map_err(source)?;
+                write_index(Path::new(path), &saved, options).map_err(source)?;
                 eprintln!(
                     "saved {} checkpoints every {} packets (complete: {}, {} bytes) to {path} in {:.1} ms",
                     playback.checkpoints(),

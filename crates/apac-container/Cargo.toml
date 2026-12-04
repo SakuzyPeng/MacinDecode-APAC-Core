@@ -16,7 +16,9 @@ sha2.workspace = true
 [dev-dependencies]
 # Reader tests decode CAC fixtures; BWE2 tests require an explicit feature.
 apac-core = { workspace = true, features = ["cac"] }
+same-file = "1"
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

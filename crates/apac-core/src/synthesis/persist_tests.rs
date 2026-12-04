@@ -10,7 +10,7 @@ use crate::frame::{
 use crate::prelude::*;
 use crate::record::{ConfigField, DigestUnit, FieldValue};
 use crate::synthesis::{
-    Checkpoint, Decoder, StreamKind,
+    Checkpoint, Decoder, StreamKind, channel_tests,
     checkpoint_tests::{pcm, snapshot, streams},
     drc_tests,
 };
@@ -277,10 +277,8 @@ fn saved_drc_time_steps_obey_the_wire_range_in_every_sequence() {
     }
 }
 
-/// `cookie` declaring a scene graph of one position: static parent and
-/// range, zero precisions, the absolute parent, no coordinates, rotation or
-/// extensions.
-fn with_scene_graph(cookie: &[u8]) -> Vec<u8> {
+/// Insert a valid one-position graph and check its decoder rejection.
+fn assert_cookie_rejects_scene_graph(cookie: &[u8]) {
     let config = crate::config::Config::parse(cookie).unwrap();
     let present = config.ancillary.scene_graph_present.unwrap();
     assert!(!present.value);
@@ -288,6 +286,8 @@ fn with_scene_graph(cookie: &[u8]) -> Vec<u8> {
         .map(|i| (cookie[i / 8] >> (7 - i % 8)) & 1 == 1)
         .collect();
     bits[present.bit_offset] = true;
+    // Static parent and range, zero precisions, absolute parent and no
+    // coordinates, rotation or extensions.
     let graph = concat!("000001", "00", "0000", "0000", "1", "0000", "000");
     let at = present.bit_offset + 1;
     bits.splice(at..at, graph.bytes().map(|bit| bit == b'1'));
@@ -297,41 +297,39 @@ fn with_scene_graph(cookie: &[u8]) -> Vec<u8> {
         .collect();
     let size = u32::try_from(bytes.len()).unwrap();
     bytes[..4].copy_from_slice(&size.to_be_bytes());
-    bytes
+    let config = crate::config::Config::parse(&bytes).unwrap();
+    assert!(config.is_complete());
+    let graph = config.ancillary.scene_graph.as_ref().unwrap();
+    assert_eq!(graph.positions, [PositionSyntax::default()]);
+    let Err(error) = Decoder::new(&config) else {
+        panic!("a declared scene graph decodes");
+    };
+    assert!(
+        error.message.contains("ancillary.scene_graph_present=true"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
-fn saved_scene_graphs_are_malformed_as_discrete_cookies_cannot_declare_one() {
-    // Every stereo, mono and multichannel cookie stops decoding once it
-    // declares a scene graph, so none of their states holds one...
-    let mut cookies = vec![drc_tests::cookie()];
-    cookies.extend(
-        streams()
-            .into_iter()
-            .map(|(_, cookie, _)| cookie)
-            .filter(|cookie| discrete(&Decoder::from_cookie(cookie).unwrap())),
-    );
-    let kinds: Vec<_> = cookies
-        .iter()
-        .map(|cookie| Decoder::from_cookie(cookie).unwrap().info().kind)
-        .collect();
-    assert!(kinds.contains(&StreamKind::Channels), "{kinds:?}");
-    for cookie in &cookies {
-        let config = crate::config::Config::parse(&with_scene_graph(cookie)).unwrap();
-        assert!(config.is_complete());
-        let graph = config.ancillary.scene_graph.as_ref().unwrap();
-        assert_eq!(graph.positions, [PositionSyntax::default()]);
-        let Err(error) = Decoder::new(&config) else {
-            panic!("a declared scene graph decodes");
-        };
-        assert!(
-            error.message.contains("ancillary.scene_graph_present=true"),
-            "{}",
-            error.message
-        );
+fn every_discrete_layout_rejects_scene_graph_declarations() {
+    let mut channel_counts = Vec::new();
+    for fixture in channel_tests::fixtures() {
+        let cookie = channel_tests::bytes(&fixture["cookie"]);
+        let decoder = Decoder::from_cookie(&cookie).unwrap();
+        assert!(discrete(&decoder));
+        channel_counts.push(decoder.info().channel_count);
+        assert_cookie_rejects_scene_graph(&cookie);
     }
-    // ...and a saved one is malformed, whatever its syntax.
-    let mut decoder = Decoder::from_cookie(&cookies[0]).unwrap();
+    channel_counts.sort_unstable();
+    channel_counts.dedup();
+    assert_eq!(channel_counts, [1, 2, 6, 8, 12, 16, 24]);
+    assert_cookie_rejects_scene_graph(&drc_tests::cookie());
+}
+
+#[test]
+fn saved_checkpoints_reject_scene_graphs() {
+    let mut decoder = Decoder::from_cookie(&drc_tests::cookie()).unwrap();
     let initial = decoder.checkpoint();
     for position_precision in [0, usize::MAX] {
         decoder.drc.scene_graph = Some(SceneGraphState {

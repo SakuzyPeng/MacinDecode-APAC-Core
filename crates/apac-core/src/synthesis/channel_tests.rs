@@ -1,7 +1,7 @@
 //! Independent Python-authored wire fixtures exercise public decoder transactions.
 use super::*;
 use serde_json::Value;
-fn bytes(value: &Value) -> Vec<u8> {
+pub(super) fn bytes(value: &Value) -> Vec<u8> {
     value
         .as_str()
         .unwrap()
@@ -10,7 +10,7 @@ fn bytes(value: &Value) -> Vec<u8> {
         .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 16).unwrap())
         .collect()
 }
-fn fixtures() -> Vec<Value> {
+pub(super) fn fixtures() -> Vec<Value> {
     [
         include_str!("../../../../data/channel-state-fixtures-v1.json"),
         include_str!("../../../../data/layout-state-fixtures-v1.json"),

@@ -814,6 +814,9 @@ impl<R: Source> Playback<R> {
     /// `max_checkpoints`), unless this index is complete. Its checkpoints
     /// equal those that scanning would keep, and the indexer continues from
     /// its last one, so the batches it takes later merge as usual.
+    /// An indexer started before the replacement may have a different
+    /// interval. If its batch misses a checkpoint due on the new interval,
+    /// it is rejected in full. A new indexer can resume the current index.
     pub fn merge_index(&mut self, batch: IndexBatch) -> Result<bool, ReadError<Error>> {
         if batch.playback != self.id {
             return Err(invalid(
@@ -831,7 +834,18 @@ impl<R: Source> Playback<R> {
             return Ok(self.complete);
         }
         let due = self.index.entries.len() as u64 * self.index.interval;
-        if due < batch.start {
+        let mut next_due = due;
+        // A worker can still be collecting on the grid of a replaced index.
+        // Check the whole batch before changing any of the kept checkpoints.
+        for (cursor, _) in &batch.entries {
+            if cursor.packet() == next_due {
+                next_due = next_due.saturating_add(self.index.interval);
+            }
+        }
+        if due < batch.start
+            || next_due < batch.end
+            || (batch.complete && next_due <= self.media.track().packet_count)
+        {
             return Err(invalid(
                 "SQ access",
                 "index batch does not continue the index",
@@ -1109,6 +1123,9 @@ impl<S: Source> Indexer<S> {
             .map_err(|error| saved::invalid(error.message))?;
         if checkpoints.len() as u64 != count {
             return Err(saved::malformed("checkpoint count"));
+        }
+        if index.complete && self.media.track().packet_count - last >= index.interval {
+            return Err(saved::malformed("complete index coverage"));
         }
         let mut initial = self.decoder.clone();
         initial.reset();

@@ -222,6 +222,41 @@ fn a_loaded_index_replaces_an_incomplete_index_but_never_a_complete_one() {
 }
 
 #[test]
+fn older_workers_must_cover_the_interval_of_a_loaded_index() {
+    let options = OPTIONS[0];
+    let inputs = inputs(40);
+    let input = inputs.iter().find(discrete).unwrap();
+    let mut partial = open(input, options);
+    assert!(!partial.extend_index(9).unwrap());
+    let saved = save(&mut partial, input);
+    for old_interval in [16, 3, 2] {
+        let mut playback = open(
+            input,
+            PlaybackOptions {
+                checkpoint_interval: old_interval,
+                ..options
+            },
+        );
+        let mut older = playback.indexer(Shared::new(&input.file)).unwrap();
+        assert!(older.run(u64::MAX).unwrap());
+        let mut loader = playback.indexer(Shared::new(&input.file)).unwrap();
+        assert!(!loader.load_index(&saved).unwrap());
+        assert!(!playback.merge_index(loader.take_batch()).unwrap());
+        let before = index_state(&playback);
+        let merged = playback.merge_index(older.take_batch());
+        if old_interval == 2 {
+            assert!(merged.unwrap());
+        } else {
+            assert_eq!(rejected(merged), "index batch does not continue the index");
+            assert_eq!(index_state(&playback), before);
+            index_in_steps(&mut playback, &mut loader, 7);
+        }
+        assert!(playback.index_complete());
+        assert_bounded_seeks(&mut playback, input, &input.name);
+    }
+}
+
+#[test]
 fn digest_reuse_rechecks_length_revision_and_unversioned_content() {
     let stream = crate::test_streams::streams()
         .into_iter()

@@ -394,7 +394,7 @@ fn write_parameters(w: &mut Writer, parameters: &DrcParameters) -> Option<()> {
     Some(())
 }
 fn read_parameters(r: &mut Reader<'_>) -> Result<DrcParameters> {
-    Ok(DrcParameters {
+    let parameters = DrcParameters {
         coefficient_location: r.u8()?,
         gain_sequences: r.u8()?,
         gain_sets: r.u8()?,
@@ -405,7 +405,11 @@ fn read_parameters(r: &mut Reader<'_>) -> Result<DrcParameters> {
         time_alignment: r.bool()?,
         frame_samples: r.u16()?,
         time_delta_min: r.u16()?,
-    })
+    };
+    if !DrcParameters::TIME_DELTA_MIN_RANGE.contains(&parameters.time_delta_min) {
+        return Err(malformed("DRC time step"));
+    }
+    Ok(parameters)
 }
 
 fn write_sequence(w: &mut Writer, sequence: &DrcSequenceParameters) -> Option<()> {

@@ -263,6 +263,33 @@ fn full_state(channels: u64) -> DrcState {
 }
 
 #[test]
+fn saved_drc_time_steps_obey_the_wire_range_in_every_sequence() {
+    let mut decoder = Decoder::from_cookie(&drc_tests::cookie()).unwrap();
+    for shared in [false, true] {
+        for (step, valid) in [(0, false), (1, true), (2048, true), (2049, false)] {
+            decoder.drc = full_state(decoder.drc.channels);
+            let config = decoder.drc.configuration.as_mut().unwrap();
+            let parameters = if shared {
+                &mut config.shared_parameters.as_mut().unwrap()[0].parameters
+            } else {
+                &mut config.parameters
+            };
+            parameters.time_delta_min = step;
+            let saved = decoder.save_checkpoints([&decoder.checkpoint()]).unwrap();
+            if valid {
+                assert!(decoder.load_checkpoints(&saved).is_ok());
+            } else {
+                reject(
+                    &decoder,
+                    &saved,
+                    "saved checkpoints are malformed: DRC time step",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn every_state_field_round_trips_and_frame_syntax_values_are_refused() {
     let (cookie, _) = drc_stream();
     let mut decoder = Decoder::from_cookie(&cookie).unwrap();

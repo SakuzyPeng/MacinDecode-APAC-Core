@@ -42,6 +42,10 @@ pub struct DrcParameters {
     pub frame_samples: u16,
     pub time_delta_min: u16,
 }
+impl DrcParameters {
+    /// The 11-bit time step minus one, converted to a sample count.
+    pub(crate) const TIME_DELTA_MIN_RANGE: core::ops::RangeInclusive<u16> = 1..=2048;
+}
 /// The DRC declaration in effect, with its source and recorded fields.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]

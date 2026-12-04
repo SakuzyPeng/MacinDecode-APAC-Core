@@ -55,3 +55,25 @@ class PlaybackIndexTests(unittest.TestCase):
         self.assertTrue(index.read_bytes().startswith(b'APACINDX'))
         self.assertEqual(output.read_bytes(), bytes(4))
         self.assertEqual(neighbor.read_bytes(), b'other file')
+
+    def test_short_complete_index_is_saved_and_reused(self):
+        source = self.audio(24)
+        index = self.root / 'audio.index'
+        first = self.play(source, self.root / 'first.f32', index, '--index')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(index.read_bytes().startswith(b'APACINDX'))
+        reopened = self.play(source, self.root / 'second.f32', index, '--index')
+        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+        self.assertIn('indexed 0 packets', reopened.stderr)
+        self.assertEqual((self.root / 'second.f32').read_bytes(), (self.root / 'first.f32').read_bytes())
+
+    def test_unchanged_partial_index_is_not_replaced(self):
+        source = self.audio(96)
+        index = self.root / 'audio.index'
+        first = self.play(source, self.root / 'first.f32', index, '--start', str(70 * 1024))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        previous = self.root / 'previous.index'
+        os.link(index, previous)
+        reopened = self.play(source, self.root / 'second.f32', index)
+        self.assertEqual(reopened.returncode, 0, reopened.stderr)
+        self.assertTrue(index.samefile(previous))

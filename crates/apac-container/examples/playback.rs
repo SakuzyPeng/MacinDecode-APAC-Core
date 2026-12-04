@@ -141,8 +141,13 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     );
     // The input digest, once an indexer has read it.
     let mut digest = None;
-    let mut loaded_complete = false;
-    if let Some(path) = &options.index_file {
+    let index_file = options.index_file.as_deref().filter(|_| {
+        matches!(
+            info.kind,
+            apac_core::StreamKind::Stereo | apac_core::StreamKind::Channels
+        )
+    });
+    if let Some(path) = index_file {
         check_index_path(Path::new(path), options).map_err(source)?;
         match std::fs::read(path) {
             Ok(saved) => {
@@ -157,7 +162,6 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
                         let batch = indexer.take_batch();
                         let checkpoints = batch.len();
                         playback.merge_index(batch)?;
-                        loaded_complete = complete;
                         eprintln!(
                             "loaded {checkpoints} checkpoints every {} packets (complete: {complete}) from {path} in {:.1} ms, {:.1} ms of it for the input digest",
                             playback.checkpoint_interval(),
@@ -172,6 +176,9 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
             Err(error) => return Err(source(error)),
         }
     }
+    let index_state =
+        |p: &Playback<File>| (p.checkpoints(), p.checkpoint_interval(), p.index_complete());
+    let initial_index = index_state(&playback);
     if options.index {
         let timer = Instant::now();
         playback.extend_index_parallel(u64::MAX, options.index_threads)?;
@@ -253,9 +260,8 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
             playback.checkpoint_interval()
         );
     }
-    if let Some(path) = &options.index_file
-        && !loaded_complete
-        && playback.checkpoints() > 1
+    if let Some(path) = index_file
+        && index_state(&playback) != initial_index
     {
         let timer = Instant::now();
         let input: InputDigest = match digest {

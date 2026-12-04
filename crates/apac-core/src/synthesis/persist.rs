@@ -5,11 +5,11 @@
 //!
 //! The encoding is canonical: equal states give equal bytes. Each structure
 //! is destructured completely, so a new state field fails to compile here
-//! until the encoding carries it. Field lists, declarations and scene graphs
-//! that several checkpoints share are stored once: a declaration whose
-//! loudness metadata changes in every packet repeats only its sources. The
-//! decoder refuses stereo, mono and multichannel cookies that declare a
-//! scene graph, so their states never hold one and loading rejects one.
+//! until the encoding carries it. Shared field lists and declarations are
+//! stored once, so a declaration whose loudness metadata changes in every
+//! packet repeats only its sources. Discrete-channel cookies cannot declare
+//! a scene graph. The version 1 encoding keeps a zero scene graph table
+//! count and a zero graph reference in every checkpoint.
 use crate::prelude::*;
 use crate::{
     config::PositionSyntax,
@@ -133,10 +133,7 @@ impl Decoder {
         }
         let field_lists = r.list(|r| r.list(read_field))?;
         let configurations = r.list(|r| read_configuration(r, &field_lists))?;
-        let graphs = r.list(read_graph)?;
-        // Stereo, mono and multichannel cookies cannot declare a scene
-        // graph, so none of their states holds one.
-        if !graphs.is_empty() {
+        if r.u32()? != 0 {
             return Err(malformed("scene graph"));
         }
         let checkpoints = r.list(|r| {
@@ -146,7 +143,7 @@ impl Decoder {
                 previous_nodes: r.list(read_node)?,
                 previous_sequences: r.list(|r| r.list(read_node))?,
                 shared_syntax_used: r.bool()?,
-                scene_graph: reference(r, &graphs)?,
+                scene_graph: reference(r, &[])?,
             };
             if drc.channels != channels {
                 return Err(malformed("channel count"));
@@ -642,19 +639,4 @@ fn write_graph(w: &mut Writer, graph: &SceneGraphState) -> Option<()> {
         Some(())
     })?;
     w.str(history_sha256)
-}
-fn read_graph(r: &mut Reader<'_>) -> Result<SceneGraphState> {
-    Ok(SceneGraphState {
-        positions: r.list(|r| {
-            Ok(PositionSyntax {
-                parent_dynamic: r.bool()?,
-                range_dynamic: r.bool()?,
-                position_precision: r.usize()?,
-                rotation_precision: r.usize()?,
-                parent: r.usize()?,
-                polar: r.bool()?,
-            })
-        })?,
-        history_sha256: r.str()?,
-    })
 }

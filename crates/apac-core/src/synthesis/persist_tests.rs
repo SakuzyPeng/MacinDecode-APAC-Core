@@ -427,7 +427,7 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
     let header = &body[..80];
     let channels = decoder.drc.channels;
     // No field list, declaration or scene graph, then one checkpoint.
-    let checkpoint = |channels: u64, configuration: u32, flag: u8| {
+    let checkpoint = |channels: u64, configuration: u32, flag: u8, graph: u32| {
         let mut bytes = header.to_vec();
         bytes.extend([0; 12]);
         bytes.extend(1u32.to_le_bytes());
@@ -435,7 +435,7 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
         bytes.extend(configuration.to_le_bytes());
         bytes.extend([0; 8]);
         bytes.push(flag);
-        bytes.extend([0; 4]);
+        bytes.extend(graph.to_le_bytes());
         reseal(bytes)
     };
     let malformed = |what: &str| format!("saved checkpoints are malformed: {what}");
@@ -445,24 +445,34 @@ fn damaged_foreign_and_malformed_saved_checkpoints_are_rejected() {
     let mut empty = header.to_vec();
     empty.extend([0; 16]);
     reject(&decoder, &reseal(empty), &malformed("no checkpoint"));
+    // The table count alone rules out this state, even when the body ends there.
+    let mut graph_table = header.to_vec();
+    graph_table.extend([0; 8]); // empty field lists and configurations
+    graph_table.extend(1u32.to_le_bytes());
+    reject(&decoder, &reseal(graph_table), &malformed("scene graph"));
     assert_eq!(
         decoder
-            .load_checkpoints(&checkpoint(channels, 0, 1))
+            .load_checkpoints(&checkpoint(channels, 0, 1, 0))
             .unwrap()
             .len(),
         1
     );
     reject(
         &decoder,
-        &checkpoint(channels, 1, 1),
+        &checkpoint(channels, 1, 1, 0),
         &malformed("reference"),
     );
     reject(
         &decoder,
-        &checkpoint(channels + 1, 0, 1),
+        &checkpoint(channels, 0, 1, 1),
+        &malformed("reference"),
+    );
+    reject(
+        &decoder,
+        &checkpoint(channels + 1, 0, 1, 0),
         &malformed("channel count"),
     );
-    reject(&decoder, &checkpoint(channels, 0, 2), &malformed("flag"));
+    reject(&decoder, &checkpoint(channels, 0, 2, 0), &malformed("flag"));
     // Whatever a byte becomes, loading returns rather than panics.
     for at in (0..body.len()).step_by(body.len() / 600 + 1) {
         for value in [0, 1, 0x7f, 0xff] {

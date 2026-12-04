@@ -855,7 +855,9 @@ impl<R: Source> Playback<R> {
     /// index can be saved too; equal indexes give equal bytes. Stereo, mono
     /// and multichannel streams only: the state of HOA and composite
     /// streams cannot be saved yet.
-    pub fn save_index(&self, input: &InputDigest) -> Result<Vec<u8>, ReadError<Error>> {
+    /// Saving rechecks the input's length and revision. Sources without a
+    /// revision are hashed again to verify the supplied digest.
+    pub fn save_index(&mut self, input: &InputDigest) -> Result<Vec<u8>, ReadError<Error>> {
         if input.playback != self.id {
             return Err(saved::invalid(
                 "input digest belongs to a different playback",
@@ -863,6 +865,13 @@ impl<R: Source> Playback<R> {
         }
         if !saves_checkpoints(&self.decoder) {
             return Err(saved::invalid(UNSAVED_KIND));
+        }
+        if self.media.track().revision.is_some() {
+            self.media
+                .check_digest_source()
+                .map_err(ReadError::Source)?;
+        } else if self.media.sha256().map_err(ReadError::Source)? != input.sha256 {
+            return Err(saved::invalid(OTHER_INPUT));
         }
         let states = self
             .decoder
@@ -1037,12 +1046,15 @@ impl<S: Source> Indexer<S> {
     pub fn scanned_packets(&self) -> u64 {
         self.scanned_packets
     }
-    /// The SHA-256 of the whole input, read through this indexer's handle
-    /// the first time and kept: what [`Playback::save_index`] binds a saved
-    /// index to. Rejected, keeping nothing, when the input's length or
-    /// revision changes from the opening to the end of the reading.
+    /// The SHA-256 of the whole input, read through this indexer's handle.
+    /// A source with a revision can reuse its digest after its length and
+    /// revision are checked against opening. Other sources are hashed on
+    /// every call.
     pub fn input_digest(&mut self) -> Result<InputDigest, ReadError<Error>> {
         if let Some(digest) = &self.digest {
+            self.media
+                .check_digest_source()
+                .map_err(ReadError::Source)?;
             return Ok(digest.clone());
         }
         let sha256 = self.media.sha256().map_err(ReadError::Source)?;
@@ -1051,13 +1063,15 @@ impl<S: Source> Indexer<S> {
             sha256,
             bytes: self.media.track().file_bytes,
         };
-        self.digest = Some(digest.clone());
+        if self.media.track().revision.is_some() {
+            self.digest = Some(digest.clone());
+        }
         Ok(digest)
     }
     /// Continue from an index that [`Playback::save_index`] saved for this
     /// input. The bytes are checked first: their integrity, their format,
     /// that this build wrote them and, through [`Indexer::input_digest`],
-    /// which reads the whole input once, that the input is byte for byte
+    /// which checks the current input digest, that the input is byte for byte
     /// the one they were saved for. The packet table is then walked to the
     /// last saved checkpoint, without reading audio, to place each one.
     ///
@@ -1123,6 +1137,9 @@ impl<S: Source> Indexer<S> {
                 error,
                 packet_index: None,
             })?;
+        self.media
+            .check_digest_source()
+            .map_err(ReadError::Source)?;
         self.decoder = decoder;
         self.cursor = *cursor;
         self.last_checkpoint = cursor.packet();

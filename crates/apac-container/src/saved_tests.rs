@@ -26,10 +26,10 @@ fn discrete(input: &&Input) -> bool {
 fn indexed(input: &Input, options: PlaybackOptions) -> (Playback<Shared>, Vec<u8>) {
     let mut playback = open(input, options);
     assert!(playback.extend_index(u64::MAX).unwrap());
-    let saved = save(&playback, input);
+    let saved = save(&mut playback, input);
     (playback, saved)
 }
-fn save(playback: &Playback<Shared>, input: &Input) -> Vec<u8> {
+fn save(playback: &mut Playback<Shared>, input: &Input) -> Vec<u8> {
     let mut indexer = playback.indexer(Shared::new(&input.file)).unwrap();
     playback
         .save_index(&indexer.input_digest().unwrap())
@@ -116,7 +116,7 @@ fn a_saved_index_loads_as_scanning_builds_it_and_bounds_every_seek() {
                     .extend_index_parallel(u64::MAX, NonZeroUsize::new(3).unwrap())
                     .unwrap()
             );
-            assert_eq!(save(&parallel, input), saved, "{name}");
+            assert_eq!(save(&mut parallel, input), saved, "{name}");
 
             let (mut loaded, mut indexer, complete) = load(input, options, &saved);
             assert!(complete, "{name}");
@@ -138,7 +138,7 @@ fn a_partial_saved_index_continues_to_the_index_scanning_builds() {
         let (expected, _) = indexed(input, options);
         let mut partial = open(input, options);
         assert!(!partial.extend_index(13).unwrap());
-        let saved = save(&partial, input);
+        let saved = save(&mut partial, input);
         // The indexer that loaded it continues from its last checkpoint...
         let (mut playback, mut indexer, complete) = load(input, options, &saved);
         assert!(!complete, "{name}");
@@ -196,9 +196,9 @@ fn a_loaded_index_replaces_an_incomplete_index_but_never_a_complete_one() {
 
     let mut partial = open(input, options);
     assert!(!partial.extend_index(5).unwrap());
-    let short = save(&partial, input);
+    let short = save(&mut partial, input);
     assert!(!partial.extend_index(16).unwrap());
-    let longer = save(&partial, input);
+    let longer = save(&mut partial, input);
     // Reading keeps checkpoints at packets 0, 4 and 8, where the indexer
     // starts: a saved index that ends before is left alone, unread.
     let mut playback = open(input, options);
@@ -222,6 +222,49 @@ fn a_loaded_index_replaces_an_incomplete_index_but_never_a_complete_one() {
 }
 
 #[test]
+fn digest_reuse_rechecks_length_revision_and_unversioned_content() {
+    let stream = crate::test_streams::streams()
+        .into_iter()
+        .find(|s| matches!(s.kind, StreamKind::Stereo | StreamKind::Channels))
+        .unwrap();
+    for (source, grow) in [
+        (Shared::new(&stream.file), true),
+        (Shared::new(&stream.file), false),
+        (Shared::new(&stream.file).without_revision(), false),
+    ] {
+        let mut playback =
+            Playback::open_with(Media::open(source.clone()).unwrap(), OPTIONS[0]).unwrap();
+        let mut indexer = playback.indexer(source.clone()).unwrap();
+        let digest = indexer.input_digest().unwrap();
+        assert!(playback.extend_index(u64::MAX).unwrap());
+        let saved = playback.save_index(&digest).unwrap();
+        let has_revision = playback.media().track().revision.is_some();
+        if grow {
+            source.change_quietly(digest.bytes(), &[0]);
+        } else {
+            source.change(digest.bytes() - 1, &[stream.file.last().unwrap() ^ 1]);
+        }
+        let before = indexer_state(&indexer);
+        if has_revision {
+            assert!(matches!(indexer.input_digest(), Err(ReadError::Source(_))));
+            assert!(matches!(
+                indexer.load_index(&saved),
+                Err(ReadError::Source(_))
+            ));
+            assert!(matches!(
+                playback.save_index(&digest),
+                Err(ReadError::Source(_))
+            ));
+        } else {
+            assert_ne!(indexer.input_digest().unwrap().sha256(), digest.sha256());
+            assert_eq!(rejected(indexer.load_index(&saved)), OTHER_INPUT);
+            assert_eq!(rejected(playback.save_index(&digest)), OTHER_INPUT);
+        }
+        assert_eq!(indexer_state(&indexer), before);
+    }
+}
+
+#[test]
 fn damaged_foreign_and_stale_saved_indexes_are_rejected_without_change() {
     let options = OPTIONS[0];
     let inputs = inputs(40);
@@ -230,7 +273,7 @@ fn damaged_foreign_and_stale_saved_indexes_are_rejected_without_change() {
         .filter(discrete)
         .find(|i| i.name.ends_with("caf"))
         .unwrap();
-    let (playback, saved) = indexed(input, options);
+    let (mut playback, saved) = indexed(input, options);
     let new_indexer = |source: Shared| {
         let playback = open(input, options);
         playback.indexer(source).unwrap()

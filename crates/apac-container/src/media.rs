@@ -151,10 +151,17 @@ impl<R: Source> Media<R> {
             hash.update(&block[..n]);
             offset += n as u64;
         }
-        if self.file.length()? != bytes || self.file.revision()? != self.track.revision {
+        self.check_digest_source()?;
+        Ok(hash.finalize().into())
+    }
+    /// Verify the input metadata recorded when the container was opened.
+    pub(crate) fn check_digest_source(&mut self) -> Result<()> {
+        if self.file.length()? != self.track.file_bytes
+            || self.file.revision()? != self.track.revision
+        {
             return Err(Error::new("input digest", "input changed during reading"));
         }
-        Ok(hash.finalize().into())
+        Ok(())
     }
     /// Check the remaining table entries and their data bounds, including
     /// the table end, without reading audio or moving the caller's cursor.

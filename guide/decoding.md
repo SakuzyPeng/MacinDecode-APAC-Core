@@ -21,7 +21,7 @@ Windows PowerShell 使用 `.\mapac.exe`；macOS／Linux 在程序目录使用 `.
 | --- | --- |
 | WAV | WAVE_FORMAT_EXTENSIBLE、IEEE Float32、明确的声道 mask 和 `fact`；支持 Mono、Stereo、5.1、7.1、7.1.4 的已确认布局标签 |
 | RF64 | 与 WAV 相同的格式和布局；使用 `ds64` 保存 64 位大小与帧数。WAV 的 RIFF 长度无法用 32 位表示时自动升级，也可显式强制使用 |
-| CAF | `lpcm`、Float32、小端，保存 `desc`、`chan`、`data`；保留原布局标签、bitmap、描述项及通道顺序，支持 9.1.6、22.2、零至三阶 HOA 和已支持的组合流 |
+| CAF | `lpcm`、Float32、小端，保存 `desc`、`chan`、`data`；保留原布局标签、bitmap、描述项及通道顺序，支持 9.1.6、22.2、零至十阶 HOA 和已支持的组合流 |
 
 WAV 按其标准 speaker mask 的位顺序写入。7.1 和 7.1.4 的源顺序 `L R C LFE Ls Rs Rls Rrs ...` 转为 `L R C LFE Rls Rrs Ls Rs ...`，只复制样本位模式。不能准确映射的布局在创建输出前拒绝，并提示 `mapac decode-sq INPUT -o output.caf`；不改成匿名通道。CAF 保留解码器的通道顺序和已有布局描述，HOA 不会被解释为扬声器布局。
 

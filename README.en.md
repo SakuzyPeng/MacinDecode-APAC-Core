@@ -41,14 +41,14 @@ The detailed guides are in Chinese; this quickstart is available in English.
 
 Versioned CLI packages and release notes are distributed through GitHub Releases. Open the version's **Assets** section and choose the archive for your computer. [GitHub Releases](https://github.com/SakuzyPeng/MacinDecode-APAC-Core/releases)
 
-| Your computer | v0.2.0 archive |
+| Your computer | v0.3.0 archive |
 | --- | --- |
-| Windows 10/11, 64-bit Intel / AMD PC | `mapac-v0.2.0-x86_64-pc-windows-msvc.zip` |
-| Linux, 64-bit Intel / AMD PC, glibc 2.35 or later (such as Ubuntu 22.04) | `mapac-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon Mac (M1 or newer, tested on macOS 26) | `mapac-v0.2.0-aarch64-apple-darwin.tar.gz` |
+| Windows 10/11, 64-bit Intel / AMD PC | `mapac-v0.3.0-x86_64-pc-windows-msvc.zip` |
+| Linux, 64-bit Intel / AMD PC, glibc 2.35 or later (such as Ubuntu 22.04) | `mapac-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon Mac (M1 or newer, tested on macOS 26) | `mapac-v0.3.0-aarch64-apple-darwin.tar.gz` |
 
 Extract the archive and run the executable from a terminal. Packages run without installing Rust or an additional decoder. Documentation, licenses and `build-info.json` are included, with an adjacent `.sha256` checksum file.
-v0.2.0 supports HOA orders zero through ten. Distributed binaries return `bwe2-unavailable` for active BWE2 frames. See the release notes for features and limits, and development for checksum commands. [v0.2.0 release notes](guide/releases/v0.2.0.md) · [Download verification](guide/development.md#ci-与构建产物)
+v0.3.0 adds opt-in multithreaded decoding for discrete-channel streams. Distributed binaries return `bwe2-unavailable` for active BWE2 frames. [v0.3.0 release notes](guide/releases/v0.3.0.md) · [Download verification](guide/development.md#ci-与构建产物)
 
 Development packages are available under **Artifacts** in successful full Build runs as `mapac-TARGET`, containing a `mapac-TARGET-SHA12` archive. You can also build the current `main` branch. [Build workflow](https://github.com/SakuzyPeng/MacinDecode-APAC-Core/actions/workflows/build.yml) · [Source build](#building-from-source)
 
@@ -216,7 +216,7 @@ Detailed guides are in Chinese.
 
 | Document | Contents |
 | --- | --- |
-| [CLI version notes](guide/releases/v0.2.0.md) | Downloads, features and distribution scope for v0.2.0 |
+| [CLI version notes](guide/releases/v0.3.0.md) | Downloads, features and distribution scope for v0.3.0 |
 | [Command reference](guide/commands.md) | All subcommands, options, output files and exit codes |
 | [Decoding and library APIs](guide/decoding.md) | PCM output, range decoding, `Decoder`, `Reader` and `Playback` |
 | [Support boundaries](guide/support.md) | Supported paths, rejection conditions and numeric relationship to Apple's reference |

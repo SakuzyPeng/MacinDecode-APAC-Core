@@ -66,6 +66,10 @@ pub fn f64_bits(bits: u64) -> String {
     format!("f64::from_bits(0x{bits:016x})")
 }
 
+pub fn f32_bits(value: f32) -> String {
+    format!("f32::from_bits(0x{:08x})", value.to_bits())
+}
+
 pub fn pair<T: Display>(values: [T; 2]) -> String {
     format!("[{}, {}]", values[0], values[1])
 }

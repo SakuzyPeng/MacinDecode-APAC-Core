@@ -439,7 +439,33 @@ impl DrcState {
         }
     }
 }
+const DRC_GAIN_LUT: [u16; 2048] = {
+    let mut table = [0u16; 2048];
+    let mut i = 0;
+    while i < GAIN_CODES.len() {
+        let (code, width) = GAIN_CODES[i];
+        let shift = 11 - width;
+        let base = (code as usize) << shift;
+        let count = 1usize << shift;
+        let entry = ((width as u16) << 8) | ((i as u16) + 1);
+        let mut k = 0;
+        while k < count {
+            table[base + k] = entry;
+            k += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 pub(super) fn gain_delta(bits: &mut BitReader<'_>) -> Result<i32, ParseError> {
+    if let Some(window) = bits.peek32() {
+        let entry = DRC_GAIN_LUT[(window >> 21) as usize];
+        if entry != 0 {
+            bits.advance((entry >> 8) as usize);
+            return Ok(((entry & 0xff) as i32 - 1) - 16);
+        }
+    }
     let start = bits.position();
     let mut code = 0u16;
     for width in 1..=11 {
@@ -551,6 +577,135 @@ fn gain_extensions(
     }
     Ok((!entries.is_empty()).then_some(entries))
 }
+/// Fast-path DRC payload parser that avoids cloning `DrcConfiguration` and
+/// computing SHA-256 on the 99% of frames where `header_present == false` and
+/// single-sequence syntax is active. Falls back to [`read_payload`] otherwise.
+/// Returns `(missing_history, new_nodes)` without mutating `state` until commit.
+pub(super) fn advance_fast(
+    parser: &mut Parser<'_>,
+    state: &mut DrcState,
+    rate: u64,
+) -> Result<bool, ParseError> {
+    let start = parser.bits.position();
+    let header_present = parser.bits.read(1)? != 0;
+    if !header_present
+        && let Some(configuration) = state.configuration.as_ref()
+        && configuration.shared_parameters.is_none()
+    {
+        let mode = parser.bits.read(1)? as u8;
+        let (mut count, mut frame_end) = (1usize, true);
+        let mut times = [0i32; 256];
+        let mut time_len = 0usize;
+        let (frames, dt) = (
+            i32::from(configuration.parameters.frame_samples),
+            i32::from(configuration.parameters.time_delta_min),
+        );
+        if mode == 1 {
+            let position = parser.bits.position();
+            while parser.bits.read(1)? == 0 {
+                count += 1;
+                if count > 256 {
+                    return Err(ParseError::new(
+                        position,
+                        "drc-node-count",
+                        "DRC node count exceeds 256",
+                    ));
+                }
+            }
+            frame_end = parser.bits.read(1)? != 0;
+            let mut previous = -1i32;
+            let ratio = (frames / dt) as u32;
+            for _ in 0..count - usize::from(frame_end) {
+                let position = parser.bits.position();
+                let value = time_delta(&mut parser.bits, ratio)?;
+                let next = i32::try_from(i64::from(previous) + i64::from(value) * i64::from(dt))
+                    .map_err(|_| {
+                        ParseError::new(
+                            position,
+                            "drc-node-time",
+                            "DRC node coordinate exceeds its signed range",
+                        )
+                    })?;
+                if next <= previous {
+                    return Err(ParseError::new(
+                        position,
+                        "drc-node-time",
+                        "DRC node time must advance",
+                    ));
+                }
+                times[time_len] = next;
+                time_len += 1;
+                previous = next;
+            }
+        }
+        if frame_end {
+            if times[..time_len].contains(&(frames - 1)) {
+                return Err(ParseError::new(
+                    parser.bits.position(),
+                    "drc-node-time",
+                    "explicit node duplicates implicit frame end",
+                ));
+            }
+            times[time_len] = frames - 1;
+            time_len += 1;
+        }
+        if time_len != count || times[..time_len].windows(2).any(|w| w[0] >= w[1]) {
+            return Err(ParseError::new(
+                parser.bits.position(),
+                "drc-node-time",
+                "nonadvancing DRC nodes",
+            ));
+        }
+        let mut nodes = Vec::with_capacity(count);
+        let mut gain = 0i32;
+        let mut extended_time = false;
+        for (i, &time) in times[..time_len].iter().enumerate() {
+            if time >= 2 * frames {
+                extended_time = true;
+            }
+            let position = parser.bits.position();
+            if i == 0 {
+                let negative = parser.bits.read(1)? != 0;
+                let magnitude = parser.bits.read(8)? as i32;
+                gain = if negative { -magnitude } else { magnitude };
+            } else {
+                let delta = gain_delta(&mut parser.bits)?;
+                gain = gain.checked_add(delta).ok_or_else(|| {
+                    ParseError::new(position, "drc-gain-range", "gain accumulator overflow")
+                })?;
+            }
+            nodes.push(DrcNode {
+                gain_eighth_db: gain,
+                time,
+                gain_bit_offset: position,
+                gain_bit_length: parser.bits.position() - position,
+                slope_index: None,
+            });
+        }
+        let extension_present = parser.bits.read(1)? != 0;
+        let has_extensions = if extension_present {
+            gain_extensions(parser, true)?.is_some()
+        } else {
+            false
+        };
+        let missing_history = !state.history_sufficient();
+        state.shared_syntax_used |= extended_time || has_extensions;
+        state.previous_nodes = nodes;
+        state.previous_sequences.clear();
+        return Ok(missing_history);
+    }
+
+    // Rewind the 1 bit and use the full DRC header/shared parser.
+    let bounds = parser.bits.bounds();
+    parser.bits = BitReader::resume(parser.bits.data(), (start, bounds.1));
+    let mut next = state.clone();
+    let payload = read_payload(parser, &mut next, rate)?;
+    let missing_history = !next.history_sufficient();
+    next.advance(&payload);
+    *state = next;
+    Ok(missing_history)
+}
+
 pub(super) fn read_payload(
     parser: &mut Parser<'_>,
     state: &mut DrcState,

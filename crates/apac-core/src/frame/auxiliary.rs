@@ -55,6 +55,9 @@ pub(crate) struct AuxiliaryConfiguration {
     graph: Option<SceneGraphState>,
 }
 impl AuxiliaryConfiguration {
+    pub(crate) fn has_graph(&self) -> bool {
+        self.graph.is_some()
+    }
     pub fn from_config(config: &Config) -> Self {
         let ancillary = &config.ancillary;
         Self {

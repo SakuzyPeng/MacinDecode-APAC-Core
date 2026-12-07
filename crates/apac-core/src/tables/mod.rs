@@ -108,6 +108,73 @@ impl Trie {
             used += 1;
         }
     }
+    /// Decode one symbol using the register-buffered [`FastBitReader`].
+    #[inline]
+    pub(crate) fn read_fast(
+        &self,
+        bits: &mut crate::fast::bits::FastBitReader<'_>,
+    ) -> Result<usize, ParseError> {
+        use trie_build::{
+            LUT_BITS, LUT_LEAF, LUT_LENGTH_MASK, LUT_LENGTH_SHIFT, LUT_NODE, LUT_VALUE_MASK,
+            NO_SYMBOL,
+        };
+        if let Some(lookup) = self.lookup {
+            bits.ensure(32);
+            if bits.avail() >= 32 {
+                let window = bits.peek_u32_unchecked();
+                let entry = lookup[(window >> (32 - LUT_BITS)) as usize];
+                if entry & LUT_LEAF != 0 {
+                    let len = (entry >> LUT_LENGTH_SHIFT) & LUT_LENGTH_MASK;
+                    bits.consume_unchecked(len);
+                    return Ok((entry & LUT_VALUE_MASK) as usize);
+                }
+                if entry & LUT_NODE != 0 {
+                    let mut node = (entry & LUT_VALUE_MASK) as usize;
+                    let mut used = LUT_BITS as u32;
+                    loop {
+                        let [zero, one, symbol] = self.nodes[node];
+                        if symbol != NO_SYMBOL {
+                            bits.consume_unchecked(used);
+                            return Ok(usize::from(symbol));
+                        }
+                        if used == 32 {
+                            break;
+                        }
+                        let next = if (window >> (31 - used)) & 1 == 0 {
+                            zero
+                        } else {
+                            one
+                        };
+                        if next == 0 {
+                            break;
+                        }
+                        node = usize::from(next);
+                        used += 1;
+                    }
+                }
+            }
+        }
+        let start = bits.position();
+        let mut node = 0;
+        loop {
+            let [zero, one, symbol] = self.nodes[node];
+            if symbol != NO_SYMBOL {
+                return Ok(usize::from(symbol));
+            }
+            let next = if bits.read(1)? == 0 { zero } else { one };
+            if next == 0 {
+                return Err(ParseError::new(start, "huffman", "invalid Huffman prefix"));
+            }
+            node = usize::from(next);
+        }
+    }
+}
+
+/// Pre-unpacked 10-bit prefix lookup table for fast spectral Huffman decoding.
+pub struct FastSpectralBook {
+    pub nodes: &'static [trie_build::Node],
+    pub lookup: &'static [u32; 1 << 10],
+    pub packed: &'static [u16],
 }
 
 /// Codewords and their lengths, retained where decoding or tests read them.

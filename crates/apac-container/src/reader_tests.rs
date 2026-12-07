@@ -582,3 +582,93 @@ fn reopening_a_source_preserves_its_unfinished_integrity_check() {
             if message == "audio or packet boundaries changed after validation"
     ));
 }
+
+#[test]
+fn fast_precision_reader_matches_frozen_across_streams_threads_and_seeks() {
+    for stream in streams() {
+        let discrete = matches!(stream.kind, StreamKind::Stereo | StreamKind::Channels);
+        for access in [Access::Sequential, Access::Fast] {
+            let mut frozen = open(&stream, None, None, access);
+            let expected = read_all(&mut frozen);
+            let (_, _, expected_stats) = frozen.finish().unwrap();
+
+            for threads in [1usize, 4usize] {
+                let source = Probe::new(CafReader::new(Shared::new(&stream.file)).unwrap());
+                let mut fast = Reader::open_with_precision(
+                    source,
+                    None,
+                    None,
+                    access,
+                    Precision::Fast,
+                    threads,
+                )
+                .unwrap();
+                assert_eq!(fast.fast_active(), discrete, "{}", stream.name);
+                let actual = read_all(&mut fast);
+                assert_eq!(actual.len(), expected.len(), "{}", stream.name);
+                let max_err = expected
+                    .iter()
+                    .zip(&actual)
+                    .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+                    .fold(0.0f32, f32::max);
+                if discrete {
+                    assert!(
+                        max_err < 1e-5,
+                        "{} {access:?} threads={threads} max_err={max_err}",
+                        stream.name
+                    );
+                } else {
+                    assert_eq!(actual, expected, "HOA/composite must stay bit-exact");
+                }
+                let (src, _, stats) = fast.finish().unwrap();
+                assert!(src.inner.summary().verified);
+                assert_eq!(stats.saved_frames, expected_stats.saved_frames);
+            }
+        }
+    }
+
+    // Verify fast-parallel reader handles seek cleanly on a multi-packet discrete stream.
+    let stream = streams()
+        .into_iter()
+        .find(|s| matches!(s.kind, StreamKind::Channels))
+        .unwrap();
+    let mut packets = Vec::new();
+    for i in 0..24 {
+        packets.push(stream.packets[i % stream.packets.len()].clone());
+    }
+    let file = caf(&stream.cookie, &packets).unwrap();
+    let mut frozen = Reader::open(
+        CafReader::new(Shared::new(&file)).unwrap(),
+        None,
+        None,
+        Access::Sequential,
+    )
+    .unwrap();
+    let full = read_all(&mut frozen);
+    let ch = frozen.decoder().info().channel_count as usize;
+    let _ = frozen.finish().unwrap();
+
+    let mut fast = Reader::open_with_precision(
+        CafReader::new(Shared::new(&file)).unwrap(),
+        None,
+        None,
+        Access::Fast,
+        Precision::Fast,
+        4,
+    )
+    .unwrap();
+    let mut buf = vec![0.0f32; 1024 * ch];
+    assert!(fast.read(&mut buf).unwrap() > 0);
+    fast.seek(5000).unwrap();
+    let tail = read_all(&mut fast);
+    let expected_tail = &full[5000 * ch..];
+    assert_eq!(tail.len(), expected_tail.len());
+    let max_err = expected_tail
+        .iter()
+        .zip(&tail)
+        .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-5, "seek max_err={max_err}");
+    let (src, _, _) = fast.finish().unwrap();
+    assert!(src.summary().verified);
+}

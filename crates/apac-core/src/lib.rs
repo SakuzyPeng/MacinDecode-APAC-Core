@@ -79,6 +79,7 @@ mod bwe2_math;
 mod channel_layout;
 pub mod config;
 pub mod error;
+mod fast;
 mod frame;
 pub mod identity;
 pub mod inspect;
@@ -90,6 +91,7 @@ mod tables;
 
 pub use config::{Config, ParseError};
 pub use error::DecodeError;
+pub use fast::{FAST_NUMERIC_PROFILE, FastDecoder, FastPacketWorker, Precision, PreparedPacket};
 pub use frame::{MAX_PACKET_BUFFER, PacketScanner, ScannedPacket};
 pub use model::ChannelLayout;
 pub use synthesis::{

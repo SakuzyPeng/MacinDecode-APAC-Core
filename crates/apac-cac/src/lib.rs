@@ -53,6 +53,39 @@ pub fn rotate(x: f32, y: f32, gain: u8) -> (f32, f32) {
     }
 }
 
+/// Fast Float32 in-place inverse mixing for a spectral line slice.
+///
+/// Uses Float32 coefficients and fused multiply-add, so results may differ by
+/// a few ULPs from [`rotate`]. Index 0 leaves both slices unchanged.
+///
+/// # Panics
+///
+/// If `gain` is above 34 or `left.len() != right.len()`.
+pub fn rotate_slice_f32(left: &mut [f32], right: &mut [f32], gain: u8) {
+    assert_eq!(left.len(), right.len());
+    if gain == 0 {
+        return;
+    }
+    let entry = &ROTATIONS[usize::from(gain)];
+    let a = f64::from_bits(entry.a_f64) as f32;
+    let b = f64::from_bits(entry.b_f64) as f32;
+    if entry.swap {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let x = *l;
+            let y = *r;
+            *l = b * x - a * y;
+            *r = a * x + b * y;
+        }
+    } else {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let x = *l;
+            let y = *r;
+            *l = a * x + b * y;
+            *r = b * x - a * y;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

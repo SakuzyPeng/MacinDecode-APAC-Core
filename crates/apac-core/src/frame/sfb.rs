@@ -10,13 +10,13 @@ use crate::tables::SfbRate as Rate;
 pub fn format_sha256() -> &'static str {
     crate::tables::SFB_FORMAT_SHA256
 }
-pub(super) fn rate(hz: u64) -> &'static Rate {
+pub(crate) fn rate(hz: u64) -> &'static Rate {
     crate::tables::SFB_RATES
         .iter()
         .find(|r| r.sample_rate == hz)
         .expect("qualified sample rate")
 }
-pub(super) fn offsets(hz: u64, short: bool) -> &'static [usize] {
+pub(crate) fn offsets(hz: u64, short: bool) -> &'static [usize] {
     let rate = rate(hz);
     if short { rate.short } else { rate.long }
 }

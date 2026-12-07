@@ -6,7 +6,7 @@ use crate::{
 use crate::{implementation, input::Input, packets::ReplayRange};
 pub use apac_container::PcmFormat;
 use apac_container::{Access, PacketSource, PcmSpec, Reader};
-use apac_core::Decoder;
+use apac_core::{Decoder, Precision};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
@@ -22,12 +22,26 @@ pub enum SqAccessMode {
     Fast,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct SqDecodeOptions {
     /// Absolute valid-audio coordinate; omitted starts at the input target window.
     pub start_frame: Option<u64>,
     /// Omitted exports the remaining target window (whole valid audio for CAF/MP4). Zero is rejected.
     pub frames: Option<u64>,
+    /// Numerical precision mode (`Precision::Frozen` by default).
+    pub precision: Precision,
+    /// Worker threads for `Precision::Fast` (`1` = calling thread, `0` = auto).
+    pub threads: usize,
+}
+impl Default for SqDecodeOptions {
+    fn default() -> Self {
+        Self {
+            start_frame: None,
+            frames: None,
+            precision: Precision::Frozen,
+            threads: 1,
+        }
+    }
 }
 
 /// Parse a named expected CAF input layout. HOA names default to ACN/SN3D;
@@ -66,6 +80,20 @@ pub fn parse_input_layout(value: &str) -> Result<ChannelLayout> {
         "input layout",
         "choose mono, stereo, 5.1, 7.1, 7.1.4, 9.1.6, 22.2 or hoa0..hoa3 (optional -n3d suffix)",
     ))
+}
+
+fn drc_metadata_sha256(drc: &apac_core::inspect::DrcState) -> String {
+    let mut value = json!({"channels":drc.channels,"configuration":drc.configuration,"previous_nodes":drc.previous_nodes});
+    if !drc.previous_sequences.is_empty() {
+        value["previous_sequences"] = json!(drc.previous_sequences);
+    }
+    if drc.shared_syntax_used {
+        value["shared_drc_syntax_profile"] = json!(crate::identity::HOA_SHARED_DRC_PROFILE);
+    }
+    if let Some(graph) = &drc.scene_graph {
+        value["scene_graph"] = json!(graph);
+    }
+    sha256(&serde_json::to_vec(&value).expect("finite metadata"))
 }
 
 /// `metadata_after_processing_sha256`: the SHA-256 of the committed DRC, scene
@@ -188,7 +216,7 @@ fn decode_with_access(
     };
     let preparation_seconds = total_timer.elapsed().as_secs_f64();
     let info = bundle.info().clone();
-    let mut reader = Reader::open(
+    let mut reader = Reader::open_with_precision(
         bundle,
         options.start_frame,
         options.frames,
@@ -197,7 +225,11 @@ fn decode_with_access(
         } else {
             Access::Sequential
         },
+        options.precision,
+        options.threads,
     )?;
+    let fast_active = reader.fast_active();
+    let fast_threads = reader.fast_threads();
     let table = info
         .packet_table
         .value
@@ -229,7 +261,23 @@ fn decode_with_access(
         }
         output.write_samples(&samples[..frames * channels as usize])?;
     }
+    let fast_drc = reader.fast_decoder().map(|f| f.drc_state().clone());
     let (bundle, decoder, stats) = reader.finish()?;
+    let numeric_profile = if fast_active {
+        apac_core::FAST_NUMERIC_PROFILE
+    } else {
+        crate::identity::NUMERIC_PROFILE
+    };
+    let drc_shared_used = fast_drc
+        .as_ref()
+        .map_or(decoder.metadata_state().drc.shared_syntax_used, |d| {
+            d.shared_syntax_used
+        });
+    let final_metadata_sha256 = || {
+        fast_drc
+            .as_ref()
+            .map_or_else(|| metadata_sha256(&decoder), drc_metadata_sha256)
+    };
     let saved = stats.saved_frames;
     if saved != range.frames {
         return Err(Error::new("SQ decoder", "incomplete PCM frame range"));
@@ -298,7 +346,7 @@ fn decode_with_access(
                 "drc_rules_version":crate::identity::DRC_RULES_VERSION,
                 "drc_codebook_sha256":crate::identity::drc_codebook_sha256(),
                 "drc_payloads_complete":true,
-                "numeric_profile":crate::identity::NUMERIC_PROFILE,
+                "numeric_profile":numeric_profile,
                 "cac_numeric_profile":crate::identity::CAC_NUMERIC_PROFILE,
                 "cac_tables_sha256":crate::identity::cac_math_sha256(),
                 "tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,
@@ -348,7 +396,18 @@ fn decode_with_access(
             value["additional_components"] = json!(context.additional_components());
         }
     }
-    if decoder.metadata_state().drc.shared_syntax_used {
+    if fast_active {
+        let value = pcm
+            .decoder_settings
+            .get_mut("implementation")
+            .unwrap()
+            .value
+            .as_mut()
+            .unwrap();
+        value["precision"] = json!("fast");
+        value["fast_threads"] = json!(fast_threads);
+    }
+    if drc_shared_used {
         let value = pcm
             .decoder_settings
             .get_mut("implementation")
@@ -585,7 +644,7 @@ fn decode_with_access(
                 json!(crate::identity::HOA_SALIENT_PARTITION_PROFILE);
         }
     }
-    let mut report = json!({"schema_version":SCHEMA_VERSION,"complete":true,"numeric_profile":crate::identity::NUMERIC_PROFILE,"cac_numeric_profile":crate::identity::CAC_NUMERIC_PROFILE,"tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,"tns_tables_sha256":crate::identity::tns_math_sha256(),"bwe2_numeric_profile":crate::identity::BWE2_NUMERIC_PROFILE,"bwe2_format_sha256":crate::identity::bwe2_format_sha256(),"bwe2_tables_sha256":crate::identity::bwe2_math_sha256(),"numerical_qualification":implementation::QUALIFICATION,"backend":backend,"native_apis_used":false,
+    let mut report = json!({"schema_version":SCHEMA_VERSION,"complete":true,"numeric_profile":numeric_profile,"cac_numeric_profile":crate::identity::CAC_NUMERIC_PROFILE,"tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,"tns_tables_sha256":crate::identity::tns_math_sha256(),"bwe2_numeric_profile":crate::identity::BWE2_NUMERIC_PROFILE,"bwe2_format_sha256":crate::identity::bwe2_format_sha256(),"bwe2_tables_sha256":crate::identity::bwe2_math_sha256(),"numerical_qualification":implementation::QUALIFICATION,"backend":backend,"native_apis_used":false,
         "packet_state_profile":state_profile,
         "drc_processing":"off","loudness_normalization":"off",
         "drc_rules_version":crate::identity::DRC_RULES_VERSION,
@@ -608,6 +667,10 @@ fn decode_with_access(
     if let Some(profile) = implementation::hoa_numeric_profile(&decoder) {
         report["hoa_numeric_profile"] = json!(profile);
     }
+    if fast_active {
+        report["precision"] = json!("fast");
+        report["fast_threads"] = json!(fast_threads);
+    }
     if let Some(mode) = access {
         let profile = if implementation::hoa_numeric_profile(&decoder).is_some() {
             implementation::HOA_ACCESS_PROFILE
@@ -620,7 +683,7 @@ fn decode_with_access(
             "prefix_numeric_elements":numeric_prefix_elements,"prefix_bounded_elements":bounded_prefix_elements,
             "synthesized_packets":decoded_packets,"synthesis_start_packet":first_synthesis_packet,
             "external_warmup_packets":warmup_packets,"metadata_before_output_sha256":state_before_output,
-            "metadata_after_processing_sha256":metadata_sha256(&decoder),
+            "metadata_after_processing_sha256":final_metadata_sha256(),
             "timings_seconds":{"initial_verification":preparation_seconds,"read_and_final_verification":read_seconds,
                 "prefix_scan":scan_seconds,"full_decode_parse":full_parse_seconds,"synthesis":render_seconds,
                 "packet_decode_and_synthesis":synthesis_seconds,"total":total_timer.elapsed().as_secs_f64()}});

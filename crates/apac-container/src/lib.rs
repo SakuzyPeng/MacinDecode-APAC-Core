@@ -33,6 +33,7 @@ use std::{
 };
 
 mod caf;
+mod fast_pipeline;
 mod media;
 mod mp4;
 mod pcm;
@@ -45,6 +46,7 @@ mod source;
 mod test_source;
 #[cfg(test)]
 mod test_streams;
+pub use apac_core::Precision;
 pub use caf::{CafDeclaredLayout, CafLayoutOverride, CafReader, CafSummary, Chunk};
 pub use media::{Media, PacketCursor};
 pub use mp4::{BoxRange, Brands, Mp4Reader, Mp4Summary};

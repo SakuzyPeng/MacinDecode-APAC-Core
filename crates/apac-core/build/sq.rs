@@ -116,6 +116,73 @@ pub fn numeric(out: &mut Output) {
         "pub static SQ_MATH: crate::numeric::Tables = crate::numeric::Tables {{ sha256: {:?}, inverse: &{inverse}, gains: &{gains}, short: {short}, long: {long} }};",
         raw.tables_sha256
     ));
+
+    // Fast-path Float32 tables derived from the same formula-generated data.
+    out.array(
+        true,
+        "SQ_INVERSE_F32",
+        "f32",
+        raw.inverse_quantizer_f64
+            .iter()
+            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
+    );
+    out.array(
+        true,
+        "SQ_GAINS_F32",
+        "f32",
+        raw.gains_f64
+            .iter()
+            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
+    );
+    // Re-read transforms for f32 emission (pre-normalized input modulation + post modulation + window).
+    let raw_f32: RawTables = data_json("sq-math-v2.json");
+    for n in [128usize, 1024usize] {
+        let data = &raw_f32.transforms[&n.to_string()];
+        let norm = 1.0f64 / (n as f64 * 32768.0);
+        let mut window = data.window_f64.clone();
+        window.extend(data.window_f64.iter().rev());
+        out.array(
+            true,
+            &format!("SQ_WINDOW_{n}_F32"),
+            "f32",
+            window
+                .iter()
+                .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
+        );
+        out.array(
+            true,
+            &format!("SQ_PRE_MOD_{n}_F32"),
+            "[f32; 2]",
+            data.modulation_f64.iter().map(|p| {
+                emit::pair([
+                    emit::f32_bits((f64::from_bits(p[0]) * norm) as f32),
+                    emit::f32_bits((f64::from_bits(p[1]) * norm) as f32),
+                ])
+            }),
+        );
+        out.array(
+            true,
+            &format!("SQ_POST_MOD_{n}_F32"),
+            "[f32; 2]",
+            data.modulation_f64.iter().map(|p| {
+                emit::pair([
+                    emit::f32_bits(f64::from_bits(p[0]) as f32),
+                    emit::f32_bits(f64::from_bits(p[1]) as f32),
+                ])
+            }),
+        );
+        out.array(
+            true,
+            &format!("SQ_TWIDDLES_{n}_F32"),
+            "[f32; 2]",
+            data.twiddles_f64.iter().map(|p| {
+                emit::pair([
+                    emit::f32_bits(f64::from_bits(p[0]) as f32),
+                    emit::f32_bits(f64::from_bits(p[1]) as f32),
+                ])
+            }),
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,16 +193,101 @@ struct SqBooks {
     short_offsets: Vec<usize>,
 }
 
+fn pack_spectral_symbol(cb: usize, mut index: usize) -> u16 {
+    let (size, base) = match cb {
+        1 | 2 | 3 | 4 => (4usize, 3usize),
+        5 | 6 => (2, 9),
+        7 | 8 => (2, 8),
+        9 | 10 => (2, 13),
+        11 => (2, 17),
+        _ => unreachable!("valid spectral codebook"),
+    };
+    let mut vals = [0u16; 4];
+    for v in vals[..size].iter_mut().rev() {
+        *v = (index % base) as u16;
+        index /= base;
+    }
+    match cb {
+        1 | 2 => vals[0] | (vals[1] << 2) | (vals[2] << 4) | (vals[3] << 6),
+        3 | 4 => {
+            let nz = u16::from(vals[0] != 0)
+                + u16::from(vals[1] != 0)
+                + u16::from(vals[2] != 0)
+                + u16::from(vals[3] != 0);
+            vals[0] | (vals[1] << 2) | (vals[2] << 4) | (vals[3] << 6) | (nz << 8)
+        }
+        5 | 6 => vals[0] | (vals[1] << 4),
+        7..=10 => {
+            let nz = u16::from(vals[0] != 0) + u16::from(vals[1] != 0);
+            vals[0] | (vals[1] << 4) | (nz << 8)
+        }
+        11 => {
+            let nz = u16::from(vals[0] != 0) + u16::from(vals[1] != 0);
+            vals[0] | (vals[1] << 5) | (nz << 10)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn fast_spectral_lookup(nodes: &[trie_build::Node], packed: &[u16]) -> Vec<u32> {
+    const BITS: u32 = 10;
+    (0..1u32 << BITS)
+        .map(|prefix| {
+            let mut node: u16 = 0;
+            let mut used = 0u32;
+            loop {
+                let [zero, one, symbol] = nodes[usize::from(node)];
+                if symbol != trie_build::NO_SYMBOL {
+                    break trie_build::LUT_LEAF
+                        | (used << trie_build::LUT_LENGTH_SHIFT)
+                        | u32::from(packed[usize::from(symbol)]);
+                }
+                if used == BITS {
+                    break trie_build::LUT_NODE | u32::from(node);
+                }
+                let next = if (prefix >> (BITS - 1 - used)) & 1 == 0 {
+                    zero
+                } else {
+                    one
+                };
+                if next == 0 {
+                    break 0;
+                }
+                node = next;
+                used += 1;
+            }
+        })
+        .collect()
+}
+
 /// SQ spectral and scale-factor codebooks; trie 0 is the scale-factor book.
 pub fn codebooks(out: &mut Output) {
     let books: SqBooks = data_json("sq-codebooks.json");
     let (scalefactor, scalefactor_trie) = book(out, "SQ_SCALEFACTOR", &books.scalefactor, true);
     let mut spectral = Vec::new();
     let mut tries = vec![scalefactor_trie];
+    let mut fast_books = Vec::new();
     for (i, b) in books.spectral.iter().enumerate() {
-        let (codebook, trie) = book(out, &format!("SQ_SPECTRAL_{}", i + 1), b, true);
+        let cb = i + 1;
+        let name = format!("SQ_SPECTRAL_{cb}");
+        let (codebook, trie) = book(out, &name, b, true);
         spectral.push(codebook);
         tries.push(trie);
+
+        let nodes = trie_build::build(&b.codes, &b.bits);
+        let packed: Vec<u16> = (0..b.codes.len())
+            .map(|sym| pack_spectral_symbol(cb, sym))
+            .collect();
+        let fast_lut = out.array(
+            false,
+            &format!("{name}_FAST_LUT"),
+            "u32",
+            fast_spectral_lookup(&nodes, &packed),
+        );
+        let packed_name = out.array(false, &format!("{name}_PACKED"), "u16", &packed);
+        fast_books.push(format!(
+            "crate::tables::FastSpectralBook {{ nodes: &{name}_TRIE, lookup: &{fast_lut}, packed: &{packed_name} }}"
+        ));
     }
     out.test_only();
     out.raw(&format!(
@@ -144,6 +296,12 @@ pub fn codebooks(out: &mut Output) {
     out.test_only();
     out.array(true, "SQ_SPECTRAL", "crate::tables::Codebook", spectral);
     out.array(true, "SQ_TRIES", "crate::tables::Trie", tries);
+    out.array(
+        true,
+        "SQ_FAST_BOOKS",
+        "crate::tables::FastSpectralBook",
+        fast_books,
+    );
     out.array(true, "SQ_LONG_OFFSETS", "usize", &books.long_offsets);
     out.array(true, "SQ_SHORT_OFFSETS", "usize", &books.short_offsets);
 }
@@ -209,5 +367,21 @@ pub fn tns(out: &mut Output) {
     assert_eq!(math.reflection_f64["4"].len(), 16);
     out.array(true, "TNS_REFLECTION_3", "u64", &math.reflection_f64["3"]);
     out.array(true, "TNS_REFLECTION_4", "u64", &math.reflection_f64["4"]);
+    out.array(
+        true,
+        "TNS_REFLECTION_3_F32",
+        "f32",
+        math.reflection_f64["3"]
+            .iter()
+            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
+    );
+    out.array(
+        true,
+        "TNS_REFLECTION_4_F32",
+        "f32",
+        math.reflection_f64["4"]
+            .iter()
+            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
+    );
     out.str_const("TNS_MATH_SHA256", &math.tables_sha256);
 }

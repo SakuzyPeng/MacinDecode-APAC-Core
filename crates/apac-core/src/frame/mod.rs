@@ -3,7 +3,7 @@ use crate::prelude::*;
 use crate::record::FieldValue;
 mod auxiliary;
 pub use auxiliary::{AuxiliaryPayload, SceneGraphPayload, SceneGraphState, TrimmingDeclaration};
-mod channels;
+pub(crate) mod channels;
 mod hoa;
 #[cfg(test)]
 pub(crate) mod hoa_support_tests;

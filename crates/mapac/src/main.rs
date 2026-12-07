@@ -60,6 +60,12 @@ enum Command {
         /// Container access: sequential (default), or fast prefix scanning with full input verification.
         #[arg(long, value_enum)]
         access: Option<apac_research::decode::SqAccessMode>,
+        /// Enable fast Float32 discrete-channel decoding (not bit-identical to frozen Float64; HOA/composite streams fall back to frozen).
+        #[arg(long, default_value_t = false)]
+        fast: bool,
+        /// Worker threads for --fast (0 or omitted = automatic multi-core, 1 = single-threaded).
+        #[arg(long, requires = "fast")]
+        threads: Option<usize>,
     },
     /// Parse a standalone APAC cookie with the platform-independent Rust parser.
     ParseCookie { file: PathBuf },
@@ -211,6 +217,8 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
         start_frame,
         frames,
         access,
+        fast,
+        threads,
     } = &cli.command
     {
         return Ok((
@@ -218,6 +226,12 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                 let options = apac_research::decode::SqDecodeOptions {
                     start_frame: *start_frame,
                     frames: *frames,
+                    precision: if *fast {
+                        apac_core::Precision::Fast
+                    } else {
+                        apac_core::Precision::Frozen
+                    },
+                    threads: if *fast { threads.unwrap_or(0) } else { 1 },
                 };
                 if let Some(path) = output {
                     let format = match format {

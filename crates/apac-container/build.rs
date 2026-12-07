@@ -6,7 +6,7 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const INPUTS: &[&str] = &[
+const WORKSPACE_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "data",
@@ -23,6 +23,8 @@ const INPUTS: &[&str] = &[
     "crates/apac-container/build.rs",
     "crates/apac-container/src",
 ];
+
+const PACKAGE_INPUTS: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "src"];
 
 /// Every file under `path`, skipping hidden names such as `.DS_Store`.
 fn files(path: &Path, out: &mut Vec<PathBuf>) {
@@ -45,20 +47,27 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    let root =
-        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir")).join("../..");
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let mut hash = Sha256::new();
-    for input in INPUTS {
+    let (root, inputs) = if manifest.join("Cargo.toml.orig").is_file() {
+        // The registry manifest and lockfile identify the exact published APAC
+        // dependencies. Keep their indexes separate from source builds.
+        hash.update(b"apac-container registry package\0");
+        (manifest, PACKAGE_INPUTS)
+    } else {
+        (manifest.join("../.."), WORKSPACE_INPUTS)
+    };
+    for input in inputs {
         let path = root.join(input);
         assert!(
             path.exists(),
-            "saved-index build identity needs the workspace file {input}"
+            "saved-index build identity needs the source file {input}"
         );
         println!("cargo:rerun-if-changed={}", path.display());
         let mut found = vec![];
         files(&path, &mut found);
         for file in found {
-            let name = file.strip_prefix(&root).expect("workspace file");
+            let name = file.strip_prefix(&root).expect("source file");
             let name = name.to_string_lossy().replace('\\', "/");
             let bytes =
                 std::fs::read(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));

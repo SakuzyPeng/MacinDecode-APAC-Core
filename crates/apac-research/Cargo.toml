@@ -3,8 +3,11 @@ name = "apac-research"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 build = "build.rs"
 description = "APAC research reports, packet bundles, containers and CLI drivers"
+include = ["LICENSE", "build.rs", "src/**"]
 
 [features]
 clap = ["dep:clap"]

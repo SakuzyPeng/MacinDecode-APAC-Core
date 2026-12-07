@@ -18,7 +18,12 @@ struct Math {
 
 fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let path = manifest.join("../../data/cac-math-v1.json");
+    let path = manifest.join("data/cac-math-v1.json");
+    let path = if path.is_file() {
+        path
+    } else {
+        manifest.join("../../data/cac-math-v1.json")
+    };
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let math: Math = serde_json::from_slice(&bytes).expect("parse cac-math-v1.json");

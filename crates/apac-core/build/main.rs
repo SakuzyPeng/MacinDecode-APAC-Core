@@ -20,9 +20,14 @@ use std::path::PathBuf;
 
 /// Reads a data file and asks Cargo to rerun when it changes.
 fn data_bytes(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
-        .join("../../data")
-        .join(name);
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let data = manifest.join("data");
+    let data = if data.is_dir() {
+        data
+    } else {
+        manifest.join("../../data")
+    };
+    let path = data.join(name);
     println!("cargo:rerun-if-changed={}", path.display());
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     if name.ends_with("-measured-v1.json") {

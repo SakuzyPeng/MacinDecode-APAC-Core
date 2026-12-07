@@ -3,7 +3,10 @@ name = "mapac"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Portable Apple Positional Audio Codec decoder and inspection CLI"
+include = ["LICENSE", "src/**"]
 
 [features]
 # BWE2 is disabled by default and requires an explicit external research input.

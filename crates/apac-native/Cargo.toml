@@ -3,8 +3,11 @@ name = "apac-native"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "macOS AudioToolbox reference tools for APAC research"
 build = "build.rs"
+include = ["LICENSE", "build.rs", "src/**", "native/audio_toolbox.c", "tests/data/hoa-native-boundary.json"]
 
 [dependencies]
 apac-core.workspace = true

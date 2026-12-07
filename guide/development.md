@@ -108,3 +108,15 @@ python3 -B scripts/generate_dependency_licenses.py --check
 ```
 
 CI 复用依赖缓存；构建后的内部程序与验收记录保留一天，最终一致性汇总保留七天。完整覆盖与报告规则见 [验证范围](validation.md)。
+
+### 发布到 crates.io
+
+将 workspace 版本和根 `Cargo.toml` 中各 `apac-*` 路径依赖的精确版本一并更新。使用支持符号链接的检出，Cargo 会将各包所需的数值数据、许可证及原生桥接源码打包成普通文件。`apac-no-std-example` 仅供仓库内演示。
+
+```sh
+cargo +1.98.0 package --workspace --exclude apac-no-std-example --locked
+```
+
+先检查 `target/package` 下的归档和解包构建结果。发布顺序为 `apac-bwe2`、`apac-cac`、`apac-core`、`apac-container`、`apac-research`、`apac-native`、`mapac`。每个包发布后等待其可从索引解析，再发布依赖它的包。发行包的默认构建关闭 BWE2。`apac-bwe2` 归档只包含公开的数学数据和经核验的增益，启用该功能仍须显式提供外部 LSF 输入。
+
+crates.io 构建的 `apac-container` 使用包内源码、精确依赖、锁文件和目标平台生成定位索引身份。源码检出构建使用 workspace 身份，两者之间的播放索引需重新生成。

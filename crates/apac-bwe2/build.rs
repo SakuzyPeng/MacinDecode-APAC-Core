@@ -7,10 +7,14 @@ use std::fmt::{Display, Write};
 use std::path::PathBuf;
 
 fn data_bytes(name: &str) -> Vec<u8> {
-    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
-        .join("../..")
-        .canonicalize()
-        .expect("repository root");
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let root = if manifest.join("Cargo.toml.orig").is_file() {
+        manifest
+    } else {
+        manifest.join("../..")
+    }
+    .canonicalize()
+    .expect("source root");
     let path = if name == "bwe2-format-v1.json" {
         let path = PathBuf::from(std::env::var_os("APAC_BWE2_TABLE").expect(
             "BWE2 requires an external APAC_BWE2_TABLE; original LSF tables are not distributed",

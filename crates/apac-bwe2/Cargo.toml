@@ -3,13 +3,16 @@ name = "apac-bwe2"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Optional BWE2 LSF codebooks and spectral restoration for apac-core"
+repository.workspace = true
+readme.workspace = true
+description = "Optional BWE2 spectral restoration for apac-core with externally supplied LSF tables"
+include = ["LICENSE", "build.rs", "src/**", "data/bwe2-gains-measured-v1.json", "data/bwe2-math-v2.json"]
 
 [features]
 external-lsf = []
 
 [dependencies]
-libm = "0.2"
+libm = "=0.2.16"
 
 [build-dependencies]
 serde.workspace = true

@@ -20,8 +20,7 @@ pub(crate) const OPERATION: &str = "SQ access";
 const MAGIC: &[u8; 8] = b"APACINDX";
 /// Changes with the layout above.
 const FORMAT: u32 = 1;
-/// SHA-256 over the decoder crates' sources and build scripts, the data,
-/// the locked dependencies and the target (see `build.rs`).
+/// SHA-256 over the decoding inputs and target (see `build.rs`).
 pub(crate) const BUILD: &str = env!("APAC_INDEX_BUILD");
 const TRAILER: usize = 32;
 

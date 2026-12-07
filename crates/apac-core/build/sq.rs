@@ -195,7 +195,7 @@ struct SqBooks {
 
 fn pack_spectral_symbol(cb: usize, mut index: usize) -> u16 {
     let (size, base) = match cb {
-        1 | 2 | 3 | 4 => (4usize, 3usize),
+        1..=4 => (4usize, 3usize),
         5 | 6 => (2, 9),
         7 | 8 => (2, 8),
         9 | 10 => (2, 13),
@@ -367,21 +367,5 @@ pub fn tns(out: &mut Output) {
     assert_eq!(math.reflection_f64["4"].len(), 16);
     out.array(true, "TNS_REFLECTION_3", "u64", &math.reflection_f64["3"]);
     out.array(true, "TNS_REFLECTION_4", "u64", &math.reflection_f64["4"]);
-    out.array(
-        true,
-        "TNS_REFLECTION_3_F32",
-        "f32",
-        math.reflection_f64["3"]
-            .iter()
-            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
-    );
-    out.array(
-        true,
-        "TNS_REFLECTION_4_F32",
-        "f32",
-        math.reflection_f64["4"]
-            .iter()
-            .map(|&b| emit::f32_bits(f64::from_bits(b) as f32)),
-    );
     out.str_const("TNS_MATH_SHA256", &math.tables_sha256);
 }

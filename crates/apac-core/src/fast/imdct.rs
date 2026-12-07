@@ -1,7 +1,7 @@
 //! Fast Float32 Radix-4 IMDCT + fused windowing and overlap-add.
 //!
 //! Uses SoA (`re`, `im`) stack arrays, fused bit-reversal during pre-modulation,
-//! Radix-4 butterflies with hardware FMA (`mul_add`), and zero heap allocation.
+//! Radix-4 butterflies, and zero heap allocation.
 use crate::tables;
 
 /// Digit-reversal table for `512 = 2 * 4^4` (1 Radix-2 stage + 4 Radix-4 stages).
@@ -447,17 +447,20 @@ pub(crate) fn synthesize_overlap_add(
 /// cache-friendly block order (avoids stride-24 cache-set thrashing).
 #[inline]
 pub(crate) fn interleave_planar(planar: &[[f32; 1024]], out: &mut [f32]) {
+    let canonical = |v: f32| if v == 0.0 { 0.0 } else { v };
     let ch = planar.len();
     match ch {
         1 => {
-            out[..1024].copy_from_slice(&planar[0]);
+            for (dst, &src) in out.iter_mut().zip(&planar[0]) {
+                *dst = canonical(src);
+            }
         }
         2 => {
             let l = &planar[0];
             let r = &planar[1];
-            for (i, dst) in out[..2048].chunks_exact_mut(2).enumerate() {
-                dst[0] = l[i];
-                dst[1] = r[i];
+            for (i, dst) in out[..2048].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                dst[0] = canonical(l[i]);
+                dst[1] = canonical(r[i]);
             }
         }
         _ => {
@@ -467,7 +470,7 @@ pub(crate) fn interleave_planar(planar: &[[f32; 1024]], out: &mut [f32]) {
                 for (c, src) in planar.iter().enumerate() {
                     let s = &src[f..f + BLOCK];
                     for k in 0..BLOCK {
-                        out[(f + k) * ch + c] = s[k];
+                        out[(f + k) * ch + c] = canonical(s[k]);
                     }
                 }
                 f += BLOCK;

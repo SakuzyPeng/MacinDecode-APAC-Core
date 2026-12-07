@@ -273,7 +273,7 @@ impl ChannelFrameContext {
 /// Lightweight tail parser for the fast discrete-channel decoder when DRC,
 /// scene updates, scene graph, or custom data are enabled. Avoids report
 /// allocations, avoids cloning `DrcConfiguration` on steady-state frames, and
-/// skips per-packet SHA-256 unless a scene-graph update is actually present.
+/// commits all metadata together after tail validation.
 pub(crate) fn parse_discrete_tail_fast(
     context: &ChannelFrameContext,
     packet: &[u8],
@@ -313,65 +313,10 @@ pub(crate) fn parse_discrete_tail_fast(
         report: frame,
     };
 
-    // Fast path: DRC-only tail (the common case for Stereo / 22.2 with DRC)
-    if !has_graph && !has_scene && !has_aux && has_drc {
-        // Save lightweight rollback fields instead of cloning `DrcConfiguration`.
-        let saved_nodes = state.previous_nodes.clone();
-        let saved_seqs = state.previous_sequences.clone();
-        let saved_shared = state.shared_syntax_used;
-        let saved_cfg_len = state.configuration.is_some();
-        let result = (|| -> Result<(bool, bool), ParseError> {
-            let drc_missing_history =
-                drc::advance_fast(&mut parser, state, context.sample_rate_hz)?;
-            let _ = super::auxiliary::read_trimming(&mut parser)?;
-            if parser.bits.remaining() != 0 && parser.bits.read(1)? != 0 {
-                return Err(ParseError::new(
-                    parser.bits.position(),
-                    "packet-tail",
-                    "nonzero disabled custom-data flag is unsupported",
-                ));
-            }
-            let padding = (8 - parser.bits.position() % 8) % 8;
-            if padding != 0 && parser.bits.read(padding)? != 0 {
-                return Err(ParseError::new(
-                    parser.bits.position(),
-                    "packet-alignment",
-                    "nonzero packet alignment is unsupported",
-                ));
-            }
-            if parser.bits.remaining() != 0 {
-                return Err(ParseError::new(
-                    parser.bits.position(),
-                    "trailing-bytes",
-                    "unparsed trailing bytes",
-                ));
-            }
-            Ok((true, drc_missing_history))
-        })();
-        if result.is_err() {
-            state.previous_nodes = saved_nodes;
-            state.previous_sequences = saved_seqs;
-            state.shared_syntax_used = saved_shared;
-            if !saved_cfg_len {
-                state.configuration = None;
-            }
-        }
-        return result;
+    let mut graph_state = has_graph.then(|| state.clone());
+    if let Some(next) = &mut graph_state {
+        super::auxiliary::read_graph(&mut parser, &context.auxiliary, next)?;
     }
-
-    // General complex tail (scene graph / scene update / custom data).
-    if has_graph {
-        // Peek whether a scene-graph update is actually present before hashing.
-        let pos = parser.bits.position();
-        let update_present = parser.bits.read(1)? != 0;
-        let bounds = parser.bits.bounds();
-        parser.bits = BitReader::resume(packet, (pos, bounds.1));
-        if update_present {
-            parser.report.packet_sha256 = sha256(packet);
-        }
-    }
-    let mut next = state.clone();
-    let _ = super::auxiliary::read_graph(&mut parser, &context.auxiliary, &mut next)?;
     if has_scene && parser.flag("ancillary.audio_scenes_update_present")? {
         let (scene, scenes, end) = config::parse_scene_at(packet, parser.bits.position(), false)?;
         parser.bits.skip(end - parser.bits.position())?;
@@ -391,12 +336,15 @@ pub(crate) fn parse_discrete_tail_fast(
             ));
         }
     }
-    let mut drc_payload = false;
-    let mut drc_missing_history = false;
-    if has_drc {
-        drc_missing_history = drc::advance_fast(&mut parser, &mut next, context.sample_rate_hz)?;
-        drc_payload = true;
-    }
+    let gain = has_drc
+        .then(|| {
+            drc::read_fast(
+                &mut parser,
+                graph_state.as_ref().unwrap_or(state),
+                context.sample_rate_hz,
+            )
+        })
+        .transpose()?;
     let _ = super::auxiliary::read_trimming(&mut parser)?;
     let _ = super::auxiliary::read(&mut parser, &context.auxiliary)?;
     if has_aux && parser.bits.remaining() != 0 && parser.flag("packet.extension_terminator")? {
@@ -432,8 +380,15 @@ pub(crate) fn parse_discrete_tail_fast(
             "unparsed trailing bytes",
         ));
     }
-    *state = next;
-    Ok((drc_payload, drc_missing_history))
+    if let Some(next) = graph_state {
+        *state = next;
+    }
+    if let Some((missing, update)) = gain {
+        update.commit(state);
+        Ok((true, missing))
+    } else {
+        Ok((false, false))
+    }
 }
 /// One channel element of a packet report, through every stage.
 #[derive(Debug, Clone)]

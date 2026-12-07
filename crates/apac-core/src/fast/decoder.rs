@@ -1,7 +1,7 @@
 //! Zero-allocation Float32 fast decoder and packet-level parallel worker for
 //! discrete-channel APAC streams (Mono, Stereo, 5.1, 7.1, 7.1.4, 9.1.6, 22.2).
 //!
-//! Trades bit-exact reproduction of `apac-sq-math-v2` for Float32 FMA math,
+//! Trades bit-exact reproduction of `apac-sq-math-v2` for Float32 transforms,
 //! Radix-4 IMDCT, register-buffered specialized Huffman decoding, and optional
 //! packet-level parallelism while preserving all configuration/syntax/BWE2
 //! boundaries and atomic error rollback semantics.
@@ -40,6 +40,8 @@ struct FastWorkspace {
     spectra: Vec<[f32; 1024]>,
     planar: Vec<[f32; 1024]>,
     block_types: Vec<u8>,
+    // These channels already hold windowed halves in planar and spectra.
+    filtered: u32,
 }
 
 impl FastWorkspace {
@@ -48,6 +50,30 @@ impl FastWorkspace {
             spectra: vec![[0.0f32; 1024]; channels],
             planar: vec![[0.0f32; 1024]; channels],
             block_types: vec![0u8; channels],
+            filtered: 0,
+        }
+    }
+    fn render(&mut self, ch: usize, overlap: &mut [f32; 1024]) {
+        if self.filtered & (1 << ch) != 0 {
+            for (out, prev) in self.planar[ch].iter_mut().zip(overlap.iter()) {
+                *out += *prev;
+            }
+            overlap.copy_from_slice(&self.spectra[ch]);
+        } else {
+            imdct::synthesize_overlap_add(
+                &self.spectra[ch],
+                self.block_types[ch],
+                overlap,
+                &mut self.planar[ch],
+            );
+        }
+    }
+    fn windowed(&self, ch: usize, first: &mut [f32; 1024], second: &mut [f32; 1024]) {
+        if self.filtered & (1 << ch) != 0 {
+            first.copy_from_slice(&self.planar[ch]);
+            second.copy_from_slice(&self.spectra[ch]);
+        } else {
+            imdct::synthesize_windowed(&self.spectra[ch], self.block_types[ch], first, second);
         }
     }
 }
@@ -65,7 +91,10 @@ fn map_parse_err(stage: &'static str, err: ParseError) -> DecodeError {
     error
 }
 
-fn read_escaped(bits: &mut FastBitReader<'_>, widths: &[usize]) -> core::result::Result<u64, ParseError> {
+fn read_escaped(
+    bits: &mut FastBitReader<'_>,
+    widths: &[usize],
+) -> core::result::Result<u64, ParseError> {
     let start = bits.position();
     let mut value = 0u64;
     for &width in widths {
@@ -276,9 +305,13 @@ fn read_channel_stream(
     // Precompute first window index per group.
     let mut group_first_win = [0usize; 8];
     let mut acc_win = 0usize;
-    for g in 0..ics.group_count {
-        group_first_win[g] = acc_win;
-        acc_win += usize::from(ics.group_lens[g]);
+    for (first, &len) in group_first_win
+        .iter_mut()
+        .zip(&ics.group_lens)
+        .take(ics.group_count)
+    {
+        *first = acc_win;
+        acc_win += usize::from(len);
     }
 
     for section in &sections[..section_count] {
@@ -424,39 +457,52 @@ fn read_and_apply_cac(
     }
 }
 
-/// Read TNS syntax and apply Float32 FMA synthesis lattice in place.
+/// Read TNS syntax and apply the frozen Float64 synthesis lattice in place.
 #[inline]
 fn read_and_apply_tns(
     bits: &mut FastBitReader<'_>,
     ics: &FastIcs,
     rate: u64,
     spectrum: &mut [f32; 1024],
-) -> core::result::Result<(), ParseError> {
+) -> core::result::Result<bool, ParseError> {
     if !bits.read_bit()? {
-        return Ok(());
+        return Ok(false);
     }
     let short = ics.block_type == 2;
     let bands = sfb::rate(rate);
     let (size, full, limit, maximum, offsets) = if short {
         let offs = sfb::offsets(rate, true);
-        (128usize, offs.len() - 1, bands.tns_short_limit, 7usize, offs)
+        (
+            128usize,
+            offs.len() - 1,
+            bands.tns_short_limit,
+            7usize,
+            offs,
+        )
     } else {
         let offs = sfb::offsets(rate, false);
-        (1024usize, offs.len() - 1, bands.tns_long_limit, 12usize, offs)
+        (
+            1024usize,
+            offs.len() - 1,
+            bands.tns_long_limit,
+            12usize,
+            offs,
+        )
     };
     let active = ics.max_sfb.min(limit);
     let windows = if short { 8 } else { 1 };
 
+    let mut filtered = false;
     for window_index in 0..windows {
         let count = bits.read(if short { 1 } else { 2 })? as usize;
         if count == 0 {
             continue;
         }
         let resolution = 3 + bits.read(1)? as usize;
-        let refl_table: &[f32] = if resolution == 3 {
-            &tables::TNS_REFLECTION_3_F32
+        let refl_table: &[u64] = if resolution == 3 {
+            &tables::TNS_REFLECTION_3
         } else {
-            &tables::TNS_REFLECTION_4_F32
+            &tables::TNS_REFLECTION_4
         };
         let bias: i8 = if resolution == 3 { 4 } else { 8 };
         let mut top = full;
@@ -484,7 +530,7 @@ fn read_and_apply_tns(
             let direction = bits.read_bit()?;
             let compressed = bits.read_bit()?;
             let width = resolution - usize::from(compressed);
-            let mut refl = [0.0f32; 12];
+            let mut refl = [0.0f64; 12];
             for r in &mut refl[..order] {
                 let raw = bits.read(width)? as i8;
                 let q = if raw & (1 << (width - 1)) == 0 {
@@ -492,47 +538,44 @@ fn read_and_apply_tns(
                 } else {
                     raw - (1 << width)
                 };
-                *r = refl_table[(q + bias) as usize];
+                *r = f64::from_bits(refl_table[(q + bias) as usize]);
             }
             if start_line >= end_line {
                 continue;
             }
-            let mut state = [0.0f32; 12];
+            filtered = true;
+            // High-order filters feed their backward errors into subsequent
+            // lines. Keep coefficients and feedback in f64 until each output.
+            let mut state = [0.0f64; 12];
+            let mut filter = |line: &mut f32| -> core::result::Result<(), ParseError> {
+                let mut forward = f64::from(*line);
+                for j in (0..order).rev() {
+                    forward -= refl[j] * state[j];
+                    if j + 1 < order {
+                        state[j + 1] = state[j] + refl[j] * forward;
+                    }
+                }
+                state[0] = forward;
+                let value = forward as f32;
+                if !value.is_finite() || state[..order].iter().any(|v| !v.is_finite()) {
+                    return Err(ParseError::new(
+                        bits.position(),
+                        "tns-nonfinite",
+                        "nonfinite TNS result",
+                    ));
+                }
+                *line = if value == 0.0 { 0.0 } else { value };
+                Ok(())
+            };
+            let lines = &mut spectrum[start_line..end_line];
             if direction {
-                for line in (start_line..end_line).rev() {
-                    let mut forward = spectrum[line];
-                    for j in (0..order).rev() {
-                        forward -= refl[j] * state[j];
-                        if j + 1 < order {
-                            state[j + 1] = state[j] + refl[j] * forward;
-                        }
-                    }
-                    state[0] = forward;
-                    spectrum[line] = forward;
-                }
+                lines.iter_mut().rev().try_for_each(filter)?;
             } else {
-                for line in start_line..end_line {
-                    let mut forward = spectrum[line];
-                    for j in (0..order).rev() {
-                        forward -= refl[j] * state[j];
-                        if j + 1 < order {
-                            state[j + 1] = state[j] + refl[j] * forward;
-                        }
-                    }
-                    state[0] = forward;
-                    spectrum[line] = forward;
-                }
-            }
-            if state[..order].iter().any(|v| !v.is_finite()) {
-                return Err(ParseError::new(
-                    bits.position(),
-                    "tns-nonfinite",
-                    "nonfinite TNS filter state",
-                ));
+                lines.iter_mut().try_for_each(&mut filter)?;
             }
         }
     }
-    Ok(())
+    Ok(filtered)
 }
 
 /// Read BWE2 control bits and parameters for one non-LFE element, enforcing
@@ -592,8 +635,8 @@ fn read_and_apply_bwe2(
     }
 
     if !crate::BWE2_ENABLED {
-        for ch in 0..n {
-            if active[ch] {
+        for (ch, &enabled) in active[..n].iter().enumerate() {
+            if enabled {
                 return Err(ParseError::new(
                     start + ch,
                     "bwe2-unavailable",
@@ -648,6 +691,7 @@ fn parse_core_elements(
     let rate = context.sample_rate_hz;
     let channels = usize::from(context.channel_count);
     let mut present_mask = 0u32;
+    ws.filtered = 0;
     let mut absent_elements = 0u64;
     let mut cpe_absent = false;
 
@@ -716,8 +760,12 @@ fn parse_core_elements(
             }
 
             if !is_lfe {
-                read_and_apply_tns(bits, &left_ics, rate, &mut ws.spectra[ch0])?;
-                read_and_apply_tns(bits, &right_ics, rate, &mut ws.spectra[ch1])?;
+                if read_and_apply_tns(bits, &left_ics, rate, &mut ws.spectra[ch0])? {
+                    ws.filtered |= 1 << ch0;
+                }
+                if read_and_apply_tns(bits, &right_ics, rate, &mut ws.spectra[ch1])? {
+                    ws.filtered |= 1 << ch1;
+                }
                 read_and_apply_bwe2(
                     bits,
                     &[left_ics, right_ics],
@@ -727,7 +775,9 @@ fn parse_core_elements(
                 )?;
             }
         } else if !is_lfe {
-            read_and_apply_tns(bits, &left_ics, rate, &mut ws.spectra[ch0])?;
+            if read_and_apply_tns(bits, &left_ics, rate, &mut ws.spectra[ch0])? {
+                ws.filtered |= 1 << ch0;
+            }
             read_and_apply_bwe2(bits, &[left_ics], rate, &mut ws.spectra, &[ch0])?;
         }
     }
@@ -744,14 +794,20 @@ fn parse_core_elements(
 
     // Batch finiteness check across active spectra (auto-vectorized by LLVM).
     for ch in 0..channels {
-        if (present_mask & (1u32 << ch)) != 0
-            && !ws.spectra[ch].iter().all(|v| v.is_finite())
-        {
+        if (present_mask & (1u32 << ch)) != 0 && !ws.spectra[ch].iter().all(|v| v.is_finite()) {
             return Err(ParseError::new(
                 bits.position(),
                 "nonfinite-spectrum",
                 "nonfinite spectral coefficient",
             ));
+        }
+        if ws.filtered & (1 << ch) != 0 {
+            FastDecoder::filtered_halves(
+                &mut ws.spectra[ch],
+                ws.block_types[ch],
+                &mut ws.planar[ch],
+            )
+            .map_err(|e| ParseError::new(bits.position(), "tns-synthesis", e.message))?;
         }
     }
 
@@ -800,7 +856,7 @@ fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), P
 /// Fast Float32 decoder for discrete-channel APAC streams (Mono, Stereo, 5.1,
 /// 7.1, 7.1.4, 9.1.6, and 22.2).
 ///
-/// Unlike [`crate::Decoder`], `FastDecoder` uses Float32 FMA arithmetic and a
+/// Unlike [`crate::Decoder`], `FastDecoder` uses Float32 SQ/CAC arithmetic and a
 /// Radix-4 IMDCT, so output samples are not bit-identical to `apac-sq-math-v2`
 /// (typically matching within ~1e-6 RMS). All syntax, configuration, BWE2, and
 /// error-atomicity guarantees are preserved.
@@ -981,12 +1037,7 @@ impl FastDecoder {
         // All validation passed; synthesize and update overlaps atomically.
         for ch in 0..channels {
             if (core.present_mask & (1u32 << ch)) != 0 {
-                imdct::synthesize_overlap_add(
-                    &self.workspace.spectra[ch],
-                    self.workspace.block_types[ch],
-                    &mut self.overlaps[ch],
-                    &mut self.workspace.planar[ch],
-                );
+                self.workspace.render(ch, &mut self.overlaps[ch]);
             } else {
                 self.workspace.planar[ch].copy_from_slice(&self.overlaps[ch]);
                 self.overlaps[ch].fill(0.0);
@@ -1008,13 +1059,16 @@ impl FastDecoder {
         // Clone state so any error in preroll or current frame leaves self untouched.
         let mut next_drc = self.drc.clone();
         let mut next_overlaps = self.overlaps.clone();
-        let channels = usize::from(self.context.channel_count);
 
         // 1. Decode embedded preroll frame
         let embedded = &packet[preroll_start / 8..preroll_end / 8];
+        let inner_error = |mut e: ParseError| {
+            e.bit_offset += preroll_start;
+            map_parse_err("Fast SQ preroll", e)
+        };
         let mut inner_bits = FastBitReader::new(embedded);
-        let nested_preroll = parse_asp_header(&mut inner_bits, &self.context)
-            .map_err(|e| map_parse_err("Fast SQ preroll", e))?;
+        let nested_preroll =
+            parse_asp_header(&mut inner_bits, &self.context).map_err(inner_error)?;
         if nested_preroll.is_some() {
             return Err(DecodeError::new(
                 "Fast SQ preroll",
@@ -1022,7 +1076,7 @@ impl FastDecoder {
             ));
         }
         let inner_core = parse_core_elements(&mut inner_bits, &self.context, &mut self.workspace)
-            .map_err(|e| map_parse_err("Fast SQ preroll", e))?;
+            .map_err(inner_error)?;
 
         let mut counts = FrameInfo {
             embedded_preroll_frames: 1,
@@ -1041,22 +1095,17 @@ impl FastDecoder {
                 inner_core.core_end_bit,
                 &mut next_drc,
             )
-            .map_err(|e| map_parse_err("Fast SQ preroll", e))?;
+            .map_err(inner_error)?;
             counts.drc_payload_frames += u64::from(drc_payload);
             counts.drc_missing_history_frames += u64::from(drc_missing);
         } else {
-            parse_simple_tail(&mut inner_bits).map_err(|e| map_parse_err("Fast SQ preroll", e))?;
+            parse_simple_tail(&mut inner_bits).map_err(inner_error)?;
         }
-        for ch in 0..channels {
+        for (ch, overlap) in next_overlaps.iter_mut().enumerate() {
             if (inner_core.present_mask & (1u32 << ch)) != 0 {
-                imdct::synthesize_overlap_add(
-                    &self.workspace.spectra[ch],
-                    self.workspace.block_types[ch],
-                    &mut next_overlaps[ch],
-                    &mut self.workspace.planar[ch],
-                );
+                self.workspace.render(ch, overlap);
             } else {
-                next_overlaps[ch].fill(0.0);
+                overlap.fill(0.0);
             }
         }
 
@@ -1085,17 +1134,12 @@ impl FastDecoder {
         } else {
             parse_simple_tail(&mut bits).map_err(|e| map_parse_err("Fast SQ decoder", e))?;
         }
-        for ch in 0..channels {
+        for (ch, overlap) in next_overlaps.iter_mut().enumerate() {
             if (core.present_mask & (1u32 << ch)) != 0 {
-                imdct::synthesize_overlap_add(
-                    &self.workspace.spectra[ch],
-                    self.workspace.block_types[ch],
-                    &mut next_overlaps[ch],
-                    &mut self.workspace.planar[ch],
-                );
+                self.workspace.render(ch, overlap);
             } else {
-                self.workspace.planar[ch].copy_from_slice(&next_overlaps[ch]);
-                next_overlaps[ch].fill(0.0);
+                self.workspace.planar[ch].copy_from_slice(overlap);
+                overlap.fill(0.0);
             }
         }
 
@@ -1229,7 +1273,11 @@ impl FastPacketWorker {
 
     /// Prepare one packet reusing `windowed` to eliminate steady-state heap
     /// allocation across worker threads.
-    pub fn prepare_with_buffer(&mut self, packet: Vec<u8>, mut windowed: Vec<f32>) -> PreparedPacket {
+    pub fn prepare_with_buffer(
+        &mut self,
+        packet: Vec<u8>,
+        mut windowed: Vec<f32>,
+    ) -> PreparedPacket {
         let channels = usize::from(self.context.channel_count);
         if packet.is_empty() || packet.len() > MAX_PACKET_BUFFER {
             return PreparedPacket {
@@ -1265,16 +1313,10 @@ impl FastPacketWorker {
         for ch in 0..channels {
             if (core.present_mask & (1u32 << ch)) != 0 {
                 let base = ch * 2048;
-                let (first_slice, second_slice) =
-                    windowed[base..base + 2048].split_at_mut(1024);
+                let (first_slice, second_slice) = windowed[base..base + 2048].split_at_mut(1024);
                 let first: &mut [f32; 1024] = first_slice.try_into().expect("1024 samples");
                 let second: &mut [f32; 1024] = second_slice.try_into().expect("1024 samples");
-                imdct::synthesize_windowed(
-                    &self.workspace.spectra[ch],
-                    self.workspace.block_types[ch],
-                    first,
-                    second,
-                );
+                self.workspace.windowed(ch, first, second);
             }
         }
 
@@ -1302,6 +1344,68 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    // Synthetic stereo packets from packet_vectors.packet, with no ancillary tools.
+    const COOKIE: &str = "0000001a646170610000000008007c0180040420001200ca0000";
+
+    #[test]
+    fn high_order_tns_matches_the_reference_with_unclipped_pcm() {
+        // A long window with 49 bands, gain 104 and 12 alternating 7/-8 coefficients.
+        let packet = hex("631681083f185a03f2844178b07878787878780000");
+        let cookie = hex(COOKIE);
+        let reference = Decoder::from_cookie(&cookie)
+            .unwrap()
+            .decode_vec(&packet)
+            .unwrap();
+        assert!(
+            (0.68..0.70).contains(&reference.iter().copied().map(f32::abs).fold(0.0, f32::max))
+        );
+        let mut fast = FastDecoder::from_cookie(&cookie).unwrap();
+        for prepared in [false, true] {
+            fast.reset();
+            let mut out = [0.0; 2048];
+            if prepared {
+                let prep = fast.worker().prepare(packet.clone());
+                fast.finish_prepared(prep, &mut out).unwrap();
+            } else {
+                fast.decode(&packet, &mut out).unwrap();
+            }
+            let mut max = 0.0f32;
+            let mut squared = 0.0f64;
+            for (&a, b) in reference.iter().zip(out) {
+                max = max.max((a - b).abs());
+                squared += f64::from(a - b).powi(2);
+            }
+            let rms = (squared / reference.len() as f64).sqrt();
+            assert!(max < 1e-5 && rms < 1e-6, "max={max} rms={rms}");
+        }
+    }
+
+    #[test]
+    fn long_stop_silence_has_positive_zero_bits_in_both_paths() {
+        let mut fast = FastDecoder::from_cookie(&hex(COOKIE)).unwrap();
+        let mut par = fast.clone();
+        let mut worker = par.worker();
+        for packet in [hex("600a0d000000"), hex("6c0a0d000000")] {
+            let (mut a, mut b) = ([0.0; 2048], [0.0; 2048]);
+            fast.decode(&packet, &mut a).unwrap();
+            par.finish_prepared(worker.prepare(packet), &mut b).unwrap();
+            assert!(a.iter().chain(&b).all(|v| v.to_bits() == 0));
+        }
+    }
+
+    #[cfg(not(feature = "bwe2"))]
+    #[test]
+    fn embedded_bwe2_error_reports_the_outer_control_bit() {
+        let packet = hex("880070614640988442c8148080000800000000");
+        let mut fast = FastDecoder::from_cookie(&hex(COOKIE)).unwrap();
+        let mut out = [0.0; 2048];
+        let err = fast.decode(&packet, &mut out).unwrap_err();
+        assert!(err.message.contains("bwe2-unavailable"));
+        assert_eq!(err.bit_offset, Some(24 + 72));
+        let prep = fast.worker().prepare(packet);
+        assert_eq!(fast.finish_prepared(prep, &mut out).unwrap_err(), err);
     }
 
     #[test]

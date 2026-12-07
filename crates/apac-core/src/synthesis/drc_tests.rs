@@ -324,3 +324,35 @@ fn scanned_drc_and_preroll_packets_advance_exactly_like_advance() {
     assert_eq!(loudness(&decoder), 99);
     assert_eq!(decoder.drc.previous_nodes[0].gain_eighth_db, 12);
 }
+
+#[test]
+fn fast_metadata_only_headers_keep_the_packet_digest_and_rollback_late_errors() {
+    let raw = packet(false, Some((47, false, 0)), None, false);
+    let mut bad = packet(false, Some((61, false, 0)), None, false);
+    bad.push(0);
+    let mut reference = Decoder::from_cookie(&cookie()).unwrap();
+    reference.decode_vec(&raw).unwrap();
+    let expected = value(&reference);
+    assert_eq!(
+        expected["loudness_metadata_source_sha256"],
+        crate::model::sha256(&raw)
+    );
+    for prepared in [false, true] {
+        let mut dec = crate::FastDecoder::from_cookie(&cookie()).unwrap();
+        let mut worker = dec.worker();
+        let mut out = [0.0; 2048];
+        for (bytes, success) in [(&raw, true), (&bad, false)] {
+            let result = if prepared {
+                dec.finish_prepared(worker.prepare(bytes.clone()), &mut out)
+                    .map(|(info, _)| info)
+            } else {
+                dec.decode(bytes, &mut out)
+            };
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(
+                serde_json::to_value(&dec.drc_state().configuration).unwrap(),
+                expected
+            );
+        }
+    }
+}

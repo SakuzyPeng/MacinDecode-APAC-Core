@@ -101,7 +101,7 @@ impl<'a> FastBitReader<'a> {
     /// Read and consume `n` bits (`1..=32`) known to be in the register.
     #[inline(always)]
     pub(crate) fn read_unchecked(&mut self, n: u32) -> u32 {
-        debug_assert!(n >= 1 && n <= 32 && self.avail >= n);
+        debug_assert!((1..=32).contains(&n) && self.avail >= n);
         let value = (self.buf >> (64 - n)) as u32;
         self.buf <<= n;
         self.avail -= n;

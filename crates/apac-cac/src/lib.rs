@@ -55,8 +55,7 @@ pub fn rotate(x: f32, y: f32, gain: u8) -> (f32, f32) {
 
 /// Fast Float32 in-place inverse mixing for a spectral line slice.
 ///
-/// Uses Float32 coefficients and fused multiply-add, so results may differ by
-/// a few ULPs from [`rotate`]. Index 0 leaves both slices unchanged.
+/// Products and sums use Float32 coefficients and arithmetic. Index 0 leaves both slices unchanged.
 ///
 /// # Panics
 ///

@@ -4,6 +4,8 @@
 // `Decoder::load_checkpoints` in synthesis/persist.rs. The decoder's own
 // source is a pinned zero-equivalence consumer, so their modules are
 // declared here instead.
+#[path = "fast.rs"]
+mod fast;
 #[path = "persist.rs"]
 mod persist;
 #[cfg(test)]

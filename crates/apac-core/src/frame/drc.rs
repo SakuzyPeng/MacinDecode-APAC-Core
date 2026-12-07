@@ -577,15 +577,30 @@ fn gain_extensions(
     }
     Ok((!entries.is_empty()).then_some(entries))
 }
-/// Fast-path DRC payload parser that avoids cloning `DrcConfiguration` and
-/// computing SHA-256 on the 99% of frames where `header_present == false` and
-/// single-sequence syntax is active. Falls back to [`read_payload`] otherwise.
-/// Returns `(missing_history, new_nodes)` without mutating `state` until commit.
-pub(super) fn advance_fast(
+/// An uncommitted gain update. Headerless single-sequence packets only replace
+/// the nodes. A header or shared payload can replace the entire declaration.
+pub(super) enum GainUpdate {
+    Nodes(Vec<DrcNode>, bool),
+    State(Box<DrcState>),
+}
+impl GainUpdate {
+    pub(super) fn commit(self, state: &mut DrcState) {
+        match self {
+            Self::Nodes(nodes, shared) => {
+                state.previous_nodes = nodes;
+                state.previous_sequences.clear();
+                state.shared_syntax_used |= shared;
+            }
+            Self::State(next) => *state = *next,
+        }
+    }
+}
+
+pub(super) fn read_fast(
     parser: &mut Parser<'_>,
-    state: &mut DrcState,
+    state: &DrcState,
     rate: u64,
-) -> Result<bool, ParseError> {
+) -> Result<(bool, GainUpdate), ParseError> {
     let start = parser.bits.position();
     let header_present = parser.bits.read(1)? != 0;
     if !header_present
@@ -689,10 +704,10 @@ pub(super) fn advance_fast(
             false
         };
         let missing_history = !state.history_sufficient();
-        state.shared_syntax_used |= extended_time || has_extensions;
-        state.previous_nodes = nodes;
-        state.previous_sequences.clear();
-        return Ok(missing_history);
+        return Ok((
+            missing_history,
+            GainUpdate::Nodes(nodes, extended_time || has_extensions),
+        ));
     }
 
     // Rewind the 1 bit and use the full DRC header/shared parser.
@@ -702,8 +717,7 @@ pub(super) fn advance_fast(
     let payload = read_payload(parser, &mut next, rate)?;
     let missing_history = !next.history_sufficient();
     next.advance(&payload);
-    *state = next;
-    Ok(missing_history)
+    Ok((missing_history, GainUpdate::State(Box::new(next))))
 }
 
 pub(super) fn read_payload(
@@ -753,7 +767,7 @@ pub(super) fn read_payload(
         })?;
         previous.loudness_metadata = declaration.loudness_metadata;
         previous.loudness_metadata_source = "packet".into();
-        previous.loudness_metadata_source_sha256 = parser.report.packet_sha256.clone();
+        previous.loudness_metadata_source_sha256 = declaration.source_sha256;
     }
     let configuration = state.configuration.clone().ok_or_else(|| {
         ParseError::new(

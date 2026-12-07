@@ -106,6 +106,8 @@ CAF 的布局标签有误时，可以显式指定应采用的布局：
   --start-frame 480000 --frames 48000 --access fast
 ```
 
+离散声道可加 `--fast` 选择近似 Float32 解码。默认使用冻结精度。线程数、范围扫描及报告字段见[快速解码说明](guide/decoding.md#离散声道快速解码)。
+
 研究或 PCM 对比仍可使用 `--out decoded`：生成 `pcm.f32le` 裸 PCM、`pcm.json` 和 `decode-sq.json`，
 默认限额保持 **128 MiB**。`--out` 与 `-o` 互斥；只有裸 PCM 需要按 JSON 手动填写采样率和声道数。
 

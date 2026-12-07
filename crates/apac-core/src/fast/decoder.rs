@@ -1,4 +1,4 @@
-//! Zero-allocation Float32 fast decoder and packet-level parallel worker for
+//! Float32 fast decoder and packet-level parallel worker for
 //! discrete-channel APAC streams (Mono, Stereo, 5.1, 7.1, 7.1.4, 9.1.6, 22.2).
 //!
 //! Trades bit-exact reproduction of `apac-sq-math-v2` for Float32 transforms,
@@ -9,11 +9,7 @@ use super::bits::FastBitReader;
 use super::{huffman, imdct};
 use crate::config::ParseError;
 use crate::error::{DecodeError, Result};
-use crate::frame::{
-    ChannelFrameContext, DecodedFrameContext, DrcState, ElementKind, FrameContext,
-    MAX_PACKET_BUFFER, sfb,
-};
-use crate::model::ChannelLayout;
+use crate::frame::{ChannelFrameContext, DrcState, ElementKind, MAX_PACKET_BUFFER, sfb};
 use crate::prelude::*;
 use crate::synthesis::{FrameInfo, StreamInfo, StreamKind};
 use crate::tables;
@@ -857,15 +853,13 @@ fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), P
 /// 7.1, 7.1.4, 9.1.6, and 22.2).
 ///
 /// Unlike [`crate::Decoder`], `FastDecoder` uses Float32 SQ/CAC arithmetic and a
-/// Radix-4 IMDCT, so output samples are not bit-identical to `apac-sq-math-v2`
+/// Radix-4 IMDCT for unfiltered channels. Effective TNS filters and their
+/// window transforms use Float64. Output differs from `apac-sq-math-v2`
 /// (typically matching within ~1e-6 RMS). All syntax, configuration, BWE2, and
 /// error-atomicity guarantees are preserved.
 #[derive(Clone)]
 pub struct FastDecoder {
-    context: ChannelFrameContext,
-    kind: StreamKind,
-    layout: ChannelLayout,
-    drc: DrcState,
+    scanner: crate::Decoder,
     overlaps: Vec<[f32; 1024]>,
     workspace: FastWorkspace,
     stream: Arc<()>,
@@ -882,46 +876,17 @@ impl FastDecoder {
     /// Returns an error for HOA or composite configurations (callers using
     /// [`crate::Precision::Fast`] can fall back to [`crate::Decoder`]).
     pub fn new(config: &crate::config::Config) -> Result<Self> {
-        let decoded = DecodedFrameContext::from_config(config)?;
-        let channel_context = match decoded {
-            DecodedFrameContext::Channels(c) => c,
-            DecodedFrameContext::Hoa(_) | DecodedFrameContext::Stream(_) => {
-                return Err(DecodeError::new(
-                    "Fast SQ decoder",
-                    "fast decoder supports discrete-channel streams only",
-                ));
-            }
-        };
-        let is_stereo = channel_context.channel_count == 2;
-        if is_stereo {
-            let stereo_ctx = FrameContext::from_config(config);
-            if let Some(reason) = stereo_ctx.packet_rejection() {
-                return Err(DecodeError::new(
-                    "Fast SQ decoder",
-                    format!("unsupported configuration: {reason}"),
-                ));
-            }
-        } else if let Some(reason) = channel_context.rejection.as_deref() {
+        let scanner = crate::Decoder::new(config)?;
+        let info = scanner.info();
+        if !matches!(info.kind, StreamKind::Stereo | StreamKind::Channels) {
             return Err(DecodeError::new(
                 "Fast SQ decoder",
-                format!("unsupported configuration: {reason}"),
+                "fast decoder supports discrete-channel streams only",
             ));
         }
-        let channels = usize::from(channel_context.channel_count);
-        let layout = channel_context
-            .layout
-            .clone()
-            .expect("qualified discrete layout");
-        let drc = channel_context.initial_state();
+        let channels = info.channel_count as usize;
         Ok(Self {
-            context: channel_context,
-            kind: if is_stereo {
-                StreamKind::Stereo
-            } else {
-                StreamKind::Channels
-            },
-            layout,
-            drc,
+            scanner,
             overlaps: vec![[0.0f32; 1024]; channels],
             workspace: FastWorkspace::new(channels),
             stream: Arc::new(()),
@@ -935,18 +900,24 @@ impl FastDecoder {
 
     /// Output stream description, matching [`crate::Decoder::info`].
     pub fn info(&self) -> StreamInfo<'_> {
-        StreamInfo {
-            sample_rate_hz: self.context.sample_rate_hz,
-            channel_count: u32::from(self.context.channel_count),
-            frame_samples: 1024,
-            kind: self.kind,
-            layout: &self.layout,
-        }
+        self.scanner.info()
+    }
+
+    /// Channel transport configuration used for parsing and prefix scans.
+    pub fn transport(&self) -> &ChannelFrameContext {
+        self.scanner.transport()
+    }
+
+    /// Scan one prefix packet, committing its metadata without producing PCM.
+    /// Overlap is unchanged. Decode the predecessor of the first output packet
+    /// to prime it, as with [`crate::Decoder::advance`].
+    pub fn advance(&mut self, packet: &[u8]) -> Result<crate::AdvanceInfo> {
+        self.scanner.advance(packet)
     }
 
     /// Reset overlap and DRC state back to initial construction state.
     pub fn reset(&mut self) {
-        self.drc = self.context.initial_state();
+        self.scanner.reset();
         for overlap in &mut self.overlaps {
             overlap.fill(0.0);
         }
@@ -954,13 +925,13 @@ impl FastDecoder {
 
     /// Borrow the committed DRC and scene-graph state carried across packets.
     pub fn drc_state(&self) -> &DrcState {
-        &self.drc
+        self.scanner.metadata_state().drc
     }
 
     /// Replace the committed DRC state (e.g., after fast prefix scanning with
     /// [`crate::Decoder::advance`]) and clear synthesis overlap history.
     pub fn set_drc_state(&mut self, drc: DrcState) {
-        self.drc = drc;
+        self.scanner.set_fast_drc(drc);
         for overlap in &mut self.overlaps {
             overlap.fill(0.0);
         }
@@ -972,8 +943,8 @@ impl FastDecoder {
     /// via [`FastDecoder::finish_prepared`].
     pub fn worker(&self) -> FastPacketWorker {
         FastPacketWorker {
-            context: self.context.clone(),
-            workspace: FastWorkspace::new(usize::from(self.context.channel_count)),
+            context: self.scanner.transport().clone(),
+            workspace: FastWorkspace::new(usize::from(self.scanner.transport().channel_count)),
             stream: Arc::clone(&self.stream),
         }
     }
@@ -981,7 +952,7 @@ impl FastDecoder {
     /// Decode one outer packet into `out` (at least `1024 * channel_count`
     /// interleaved Float32 samples). On error, state is unchanged.
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<FrameInfo> {
-        let channels = usize::from(self.context.channel_count);
+        let channels = usize::from(self.scanner.transport().channel_count);
         let needed = 1024 * channels;
         if out.len() < needed {
             return Err(DecodeError::new(
@@ -1000,19 +971,19 @@ impl FastDecoder {
         }
 
         let mut bits = FastBitReader::new(packet);
-        let preroll = parse_asp_header(&mut bits, &self.context)
+        let preroll = parse_asp_header(&mut bits, self.scanner.transport())
             .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
 
         if let Some((start_bit, end_bit)) = preroll {
             return self.decode_with_preroll(packet, start_bit, end_bit, bits.position(), out);
         }
 
-        let core = parse_core_elements(&mut bits, &self.context, &mut self.workspace)
+        let core = parse_core_elements(&mut bits, self.scanner.transport(), &mut self.workspace)
             .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
 
         let mut counts = FrameInfo {
             cpe_absent: core.cpe_absent,
-            absent_elements: if self.kind == StreamKind::Stereo {
+            absent_elements: if self.scanner.info().kind == StreamKind::Stereo {
                 0
             } else {
                 core.absent_elements
@@ -1020,14 +991,11 @@ impl FastDecoder {
             ..FrameInfo::default()
         };
 
-        if self.context.has_complex_tail() {
-            let (drc_payload, drc_missing) = crate::frame::channels::parse_discrete_tail_fast(
-                &self.context,
-                packet,
-                core.core_end_bit,
-                &mut self.drc,
-            )
-            .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
+        if self.scanner.transport().has_complex_tail() {
+            let (drc_payload, drc_missing) = self
+                .scanner
+                .fast_tail(packet, core.core_end_bit)
+                .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
             counts.drc_payload_frames = u64::from(drc_payload);
             counts.drc_missing_history_frames = u64::from(drc_missing);
         } else {
@@ -1057,7 +1025,7 @@ impl FastDecoder {
         out: &mut [f32],
     ) -> Result<FrameInfo> {
         // Clone state so any error in preroll or current frame leaves self untouched.
-        let mut next_drc = self.drc.clone();
+        let mut next_drc = self.drc_state().clone();
         let mut next_overlaps = self.overlaps.clone();
 
         // 1. Decode embedded preroll frame
@@ -1068,29 +1036,33 @@ impl FastDecoder {
         };
         let mut inner_bits = FastBitReader::new(embedded);
         let nested_preroll =
-            parse_asp_header(&mut inner_bits, &self.context).map_err(inner_error)?;
+            parse_asp_header(&mut inner_bits, self.scanner.transport()).map_err(inner_error)?;
         if nested_preroll.is_some() {
             return Err(DecodeError::new(
                 "Fast SQ preroll",
                 "nested embedded preroll is unsupported",
             ));
         }
-        let inner_core = parse_core_elements(&mut inner_bits, &self.context, &mut self.workspace)
-            .map_err(inner_error)?;
+        let inner_core = parse_core_elements(
+            &mut inner_bits,
+            self.scanner.transport(),
+            &mut self.workspace,
+        )
+        .map_err(inner_error)?;
 
         let mut counts = FrameInfo {
             embedded_preroll_frames: 1,
             embedded_cpe_absent: u64::from(inner_core.cpe_absent),
-            embedded_absent_elements: if self.kind == StreamKind::Stereo {
+            embedded_absent_elements: if self.scanner.info().kind == StreamKind::Stereo {
                 0
             } else {
                 inner_core.absent_elements
             },
             ..FrameInfo::default()
         };
-        if self.context.has_complex_tail() {
+        if self.scanner.transport().has_complex_tail() {
             let (drc_payload, drc_missing) = crate::frame::channels::parse_discrete_tail_fast(
-                &self.context,
+                self.scanner.transport(),
                 embedded,
                 inner_core.core_end_bit,
                 &mut next_drc,
@@ -1113,17 +1085,17 @@ impl FastDecoder {
         let mut bits = FastBitReader::new(packet);
         bits.skip(current_start)
             .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
-        let core = parse_core_elements(&mut bits, &self.context, &mut self.workspace)
+        let core = parse_core_elements(&mut bits, self.scanner.transport(), &mut self.workspace)
             .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
         counts.cpe_absent = core.cpe_absent;
-        counts.absent_elements = if self.kind == StreamKind::Stereo {
+        counts.absent_elements = if self.scanner.info().kind == StreamKind::Stereo {
             0
         } else {
             core.absent_elements
         };
-        if self.context.has_complex_tail() {
+        if self.scanner.transport().has_complex_tail() {
             let (drc_payload, drc_missing) = crate::frame::channels::parse_discrete_tail_fast(
-                &self.context,
+                self.scanner.transport(),
                 packet,
                 core.core_end_bit,
                 &mut next_drc,
@@ -1143,7 +1115,7 @@ impl FastDecoder {
             }
         }
 
-        self.drc = next_drc;
+        self.scanner.set_fast_drc(next_drc);
         self.overlaps = next_overlaps;
         imdct::interleave_planar(&self.workspace.planar, out);
         Ok(counts)
@@ -1163,7 +1135,7 @@ impl FastDecoder {
                 "prepared packet belongs to a different decoder",
             ));
         }
-        let channels = usize::from(self.context.channel_count);
+        let channels = usize::from(self.scanner.transport().channel_count);
         let needed = 1024 * channels;
         if out.len() < needed {
             return Err(DecodeError::new(
@@ -1190,7 +1162,7 @@ impl FastDecoder {
             } => {
                 let mut counts = FrameInfo {
                     cpe_absent,
-                    absent_elements: if self.kind == StreamKind::Stereo {
+                    absent_elements: if self.scanner.info().kind == StreamKind::Stereo {
                         0
                     } else {
                         absent_elements
@@ -1198,13 +1170,9 @@ impl FastDecoder {
                     ..FrameInfo::default()
                 };
                 if let Some(packet) = tail_packet {
-                    let (drc_payload, drc_missing) =
-                        crate::frame::channels::parse_discrete_tail_fast(
-                            &self.context,
-                            &packet,
-                            core_end_bit,
-                            &mut self.drc,
-                        )
+                    let (drc_payload, drc_missing) = self
+                        .scanner
+                        .fast_tail(&packet, core_end_bit)
                         .map_err(|e| map_parse_err("Fast SQ decoder", e))?;
                     counts.drc_payload_frames = u64::from(drc_payload);
                     counts.drc_missing_history_frames = u64::from(drc_missing);

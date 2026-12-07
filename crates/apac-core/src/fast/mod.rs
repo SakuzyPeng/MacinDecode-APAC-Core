@@ -2,7 +2,7 @@
 //!
 //! This module implements [`Precision::Fast`], trading bit-exact reproduction
 //! of the frozen Float64 model (`apac-sq-math-v2`) for register-buffered
-//! specialized Huffman decoding, Float32 CAC/IMDCT and a Float64 TNS lattice, and
+//! specialized Huffman decoding, Float32 CAC/IMDCT, a Float64 TNS path, and
 //! packet-level parallelism.
 pub(crate) mod bits;
 mod decoder;

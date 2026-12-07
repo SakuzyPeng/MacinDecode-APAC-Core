@@ -1,4 +1,4 @@
-//! Bounded, packet-ordered multi-threaded fast decoding pipeline for [`Reader`].
+//! Bounded, packet-ordered multi-threaded fast decoding pipeline for [`crate::Reader`].
 //!
 //! Reads batches of packets from a [`PacketSource`] on the calling thread,
 //! fans them out round-robin to worker threads running [`FastPacketWorker`],
@@ -21,6 +21,7 @@ pub(crate) struct PreparedItem {
     pub(crate) raw_frame: u64,
     pub(crate) prepared: PreparedPacket,
     pub(crate) worker_id: usize,
+    pub(crate) prepare_time: Duration,
 }
 
 pub(crate) enum PipelineEvent<E> {
@@ -28,6 +29,7 @@ pub(crate) enum PipelineEvent<E> {
     RangeEnd,
     Eof,
     SourceError(E),
+    WorkerFailed,
 }
 
 enum SourceEnd<E> {
@@ -41,7 +43,7 @@ struct JobBatch {
 }
 
 struct ResultBatch {
-    items: Vec<(u64, u64, usize, PreparedPacket)>,
+    items: Vec<(u64, u64, usize, Duration, PreparedPacket)>,
 }
 
 pub(crate) struct FastPipeline<E> {
@@ -80,8 +82,9 @@ impl<E> FastPipeline<E> {
                         for (index, raw_frame, bytes) in batch.items {
                             let len = bytes.len();
                             let buf = brx.try_recv().unwrap_or_default();
+                            let start = Instant::now();
                             let prepared = worker.prepare_with_buffer(bytes, buf);
-                            out.push((index, raw_frame, len, prepared));
+                            out.push((index, raw_frame, len, start.elapsed(), prepared));
                         }
                         if rtx.send(ResultBatch { items: out }).is_err() {
                             break;
@@ -117,6 +120,14 @@ impl<E> FastPipeline<E> {
             ready: VecDeque::new(),
             source_end: None,
         })
+    }
+
+    /// A prefetched source failure survives an early finish or rewind.
+    pub(crate) fn into_source_error(mut self) -> Option<E> {
+        match self.source_end.take() {
+            Some(SourceEnd::Error(error)) => Some(error),
+            _ => None,
+        }
     }
 
     /// Return a recycled windowed sample buffer to the worker that allocated it.
@@ -183,7 +194,7 @@ impl<E> FastPipeline<E> {
                 .send(JobBatch { items: batch_items })
                 .is_err()
             {
-                break;
+                return PipelineEvent::WorkerFailed;
             }
             self.submitted_batches += 1;
             self.in_flight_bytes += batch_bytes;
@@ -195,26 +206,29 @@ impl<E> FastPipeline<E> {
 
         if self.collected_batches < self.submitted_batches {
             let w = self.collected_batches % self.workers;
-            if let Ok(batch) = self.res_rxs[w].recv() {
-                self.collected_batches += 1;
-                for (index, raw_frame, payload_bytes, prepared) in batch.items {
-                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(payload_bytes);
-                    self.ready.push_back(PreparedItem {
-                        index,
-                        raw_frame,
-                        prepared,
-                        worker_id: w,
-                    });
-                }
-                if let Some(item) = self.ready.pop_front() {
-                    return PipelineEvent::Packet(item);
-                }
+            let Ok(batch) = self.res_rxs[w].recv() else {
+                return PipelineEvent::WorkerFailed;
+            };
+            self.collected_batches += 1;
+            for (index, raw_frame, payload_bytes, prepare_time, prepared) in batch.items {
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(payload_bytes);
+                self.ready.push_back(PreparedItem {
+                    index,
+                    raw_frame,
+                    prepared,
+                    worker_id: w,
+                    prepare_time,
+                });
+            }
+            if let Some(item) = self.ready.pop_front() {
+                return PipelineEvent::Packet(item);
             }
         }
 
         match self.source_end.take() {
             Some(SourceEnd::RangeEnd) => PipelineEvent::RangeEnd,
-            Some(SourceEnd::Eof) | None => PipelineEvent::Eof,
+            Some(SourceEnd::Eof) => PipelineEvent::Eof,
+            None => PipelineEvent::WorkerFailed,
             Some(SourceEnd::Error(err)) => PipelineEvent::SourceError(err),
         }
     }

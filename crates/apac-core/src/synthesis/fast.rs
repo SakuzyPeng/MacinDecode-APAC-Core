@@ -17,3 +17,19 @@ impl FastDecoder {
         Ok(())
     }
 }
+
+// The prefix scanner owns the committed DRC state. Both kinds of fast
+// synthesis commit their validated tails to that same state.
+impl crate::Decoder {
+    pub(crate) fn fast_tail(
+        &mut self,
+        packet: &[u8],
+        start: usize,
+    ) -> core::result::Result<(bool, bool), crate::ParseError> {
+        crate::frame::channels::parse_discrete_tail_fast(&self.access, packet, start, &mut self.drc)
+    }
+
+    pub(crate) fn set_fast_drc(&mut self, state: crate::inspect::DrcState) {
+        self.drc = state;
+    }
+}

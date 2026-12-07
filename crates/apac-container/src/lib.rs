@@ -40,6 +40,7 @@ mod pcm;
 mod playback;
 mod range;
 mod reader;
+mod reader_decoder;
 mod saved;
 mod source;
 #[cfg(test)]
@@ -54,6 +55,7 @@ pub use pcm::{PcmFormat, PcmSpec, PcmWritePlan, PcmWriteResult, PcmWriter};
 pub use playback::{IndexBatch, Indexer, InputDigest, Playback, PlaybackOptions, PlaybackStats};
 pub use range::Range;
 pub use reader::{Access, ReadError, Reader, Stats, Timings};
+pub use reader_decoder::{ReaderBackend, ReaderDecoder};
 pub use source::PacketSource;
 
 /// Result of container operations.

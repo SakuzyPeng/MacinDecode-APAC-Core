@@ -1,8 +1,9 @@
 //! Range-limited PCM decoding over a [`PacketSource`]: packet selection,
 //! priming and range cropping, sequential or fast (state-only prefix) access.
 use crate::{
-    PacketSource, Range,
-    fast_pipeline::{FastPipeline, PipelineEvent},
+    Packet, PacketSource, Range, ReaderBackend, ReaderDecoder,
+    fast_pipeline::{FastPipeline, PipelineEvent, PreparedItem},
+    reader_decoder::BackendMut,
 };
 use apac_core::{Decoder, FastDecoder, Precision, StreamKind, error::DecodeError};
 use std::{
@@ -67,11 +68,18 @@ pub struct Timings {
     pub read: Duration,
     /// State-only access to the prefix.
     pub scan: Duration,
-    /// Parsing decoded packets.
+    /// Separate parse time for frozen decoding.
     pub parse: Duration,
-    /// Synthesizing and committing decoded packets.
+    /// Separate synthesis and commit time for frozen decoding.
     pub synthesize: Duration,
-    /// Whole decoded packets (parse through commit).
+    /// Elapsed preparation time summed over workers for committed fast packets.
+    pub fast_prepare: Duration,
+    /// Ordered completion of prepared fast packets on the calling thread.
+    pub fast_commit: Duration,
+    /// Single-thread fast decoding, including parsing and synthesis.
+    pub fast_single: Duration,
+    /// Whole decoded packets. Parallel decoding sums worker preparation and
+    /// ordered completion durations, which can overlap across packets.
     pub packet: Duration,
 }
 
@@ -161,11 +169,9 @@ enum PassState {
 /// until a successful `seek` replays the prefix (the failed packet is never
 /// skipped). A source failure (read, verification or rewind) is terminal:
 /// `read`, `seek` and `finish` are refused afterwards.
-pub struct Reader<S: PacketSource> {
+pub struct Reader<S: PacketSource, D = Decoder> {
     source: S,
-    decoder: Decoder,
-    fast: Option<FastDecoder>,
-    fast_synced: bool,
+    decoder: D,
     precision: Precision,
     fast_threads: usize,
     pipeline: Option<FastPipeline<S::Error>>,
@@ -186,12 +192,22 @@ impl<S: PacketSource> Reader<S> {
         frames: Option<u64>,
         access: Access,
     ) -> Result<Self, ReadError<S::Error>> {
-        Self::open_with_precision(source, start, frames, access, Precision::Frozen, 1)
+        Self::open_backend(
+            source,
+            start,
+            frames,
+            access,
+            Precision::Frozen,
+            1,
+            Decoder::new,
+        )
     }
     /// Like [`Reader::open`], selecting numerical [`Precision`] and worker
     /// thread count for fast discrete-channel decoding (`threads == 0` picks
     /// an automatic worker count; `threads == 1` decodes on the calling thread;
     /// non-discrete streams automatically fall back to [`Precision::Frozen`]).
+    /// The reader exposes the selected [`ReaderDecoder`] through `decoder`,
+    /// `read_with` and `finish`.
     pub fn open_with_precision(
         source: S,
         start: Option<u64>,
@@ -199,6 +215,35 @@ impl<S: PacketSource> Reader<S> {
         access: Access,
         precision: Precision,
         threads: usize,
+    ) -> Result<Reader<S, ReaderDecoder>, ReadError<S::Error>> {
+        Reader::open_backend(
+            source,
+            start,
+            frames,
+            access,
+            precision,
+            threads,
+            |config| {
+                if precision == Precision::Fast
+                    && let Ok(d) = FastDecoder::new(config)
+                {
+                    return Ok(ReaderDecoder::Fast(Box::new(d)));
+                }
+                Decoder::new(config).map(|d| ReaderDecoder::Frozen(Box::new(d)))
+            },
+        )
+    }
+}
+
+impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
+    fn open_backend(
+        source: S,
+        start: Option<u64>,
+        frames: Option<u64>,
+        access: Access,
+        precision: Precision,
+        threads: usize,
+        build: impl FnOnce(&apac_core::Config) -> Result<D, DecodeError>,
     ) -> Result<Self, ReadError<S::Error>> {
         if access == Access::Fast && !source.supports_fast_access() {
             return Err(invalid("SQ access", "fast access requires a CAF/MP4 file"));
@@ -209,7 +254,7 @@ impl<S: PacketSource> Reader<S> {
         let range = source
             .range(start, frames.unwrap_or((table.valid_frames as u64).max(1)))
             .map_err(ReadError::Source)?;
-        let decoder = Decoder::new(source.config()).map_err(|error| ReadError::Decode {
+        let decoder = build(source.config()).map_err(|error| ReadError::Decode {
             error,
             packet_index: None,
         })?;
@@ -239,12 +284,7 @@ impl<S: PacketSource> Reader<S> {
                 ),
             ));
         }
-        let fast = if precision == Precision::Fast {
-            FastDecoder::new(source.config()).ok()
-        } else {
-            None
-        };
-        let resolved_threads = if fast.is_some() {
+        let resolved_threads = if decoder.fast().is_some() {
             if threads == 0 {
                 thread::available_parallelism()
                     .map(|n| n.get())
@@ -260,8 +300,6 @@ impl<S: PacketSource> Reader<S> {
         let mut reader = Self {
             source,
             decoder,
-            fast,
-            fast_synced: true,
             precision,
             fast_threads: resolved_threads,
             pipeline: None,
@@ -282,7 +320,7 @@ impl<S: PacketSource> Reader<S> {
     }
     /// Whether the fast Float32 discrete-channel decoder is active for this stream.
     pub fn fast_active(&self) -> bool {
-        self.fast.is_some()
+        self.decoder.fast().is_some()
     }
     /// Worker thread count used when [`Reader::fast_active`] is true (`1` = calling thread).
     pub fn fast_threads(&self) -> usize {
@@ -290,10 +328,10 @@ impl<S: PacketSource> Reader<S> {
     }
     /// The fast decoder when active.
     pub fn fast_decoder(&self) -> Option<&FastDecoder> {
-        self.fast.as_ref()
+        self.decoder.fast()
     }
     /// The decoder, in the state after the last processed packet.
-    pub fn decoder(&self) -> &Decoder {
+    pub fn decoder(&self) -> &D {
         &self.decoder
     }
     /// The packet source.
@@ -325,10 +363,22 @@ impl<S: PacketSource> Reader<S> {
             _ => Ok(()),
         }
     }
+    fn stop_pipeline(&mut self) -> Result<(), ReadError<S::Error>> {
+        if let Some(error) = self
+            .pipeline
+            .take()
+            .and_then(FastPipeline::into_source_error)
+        {
+            self.state = PassState::SourceFailed;
+            return Err(ReadError::Source(error));
+        }
+        Ok(())
+    }
+
     /// Never discard a pass that may have supplied output until verified.
     /// A failure during verification or rewind leaves this reader unusable.
     fn restart_pass(&mut self) -> Result<(), ReadError<S::Error>> {
-        self.pipeline = None;
+        self.stop_pipeline()?;
         self.state = PassState::SourceFailed;
         let timer = Instant::now();
         let restarted = self
@@ -337,11 +387,10 @@ impl<S: PacketSource> Reader<S> {
             .and_then(|()| self.source.rewind());
         self.stats.timings.read += timer.elapsed();
         restarted.map_err(ReadError::Source)?;
-        self.decoder.reset();
-        if let Some(fast) = &mut self.fast {
-            fast.reset();
+        match self.decoder.backend_mut() {
+            BackendMut::Frozen(d) => d.reset(),
+            BackendMut::Fast(d) => d.reset(),
         }
-        self.fast_synced = true;
         self.state = PassState::Reading;
         Ok(())
     }
@@ -359,7 +408,7 @@ impl<S: PacketSource> Reader<S> {
     pub fn read_with(
         &mut self,
         out: &mut [f32],
-        mut on_output_start: impl FnMut(&Decoder),
+        mut on_output_start: impl FnMut(&D),
     ) -> Result<usize, ReadError<S::Error>> {
         self.check_failed()?;
         let channels = self.samples.len() / 1024;
@@ -378,103 +427,67 @@ impl<S: PacketSource> Reader<S> {
         let synthesis_start =
             (range.frames != 0).then(|| (range.raw_start / 1024).saturating_sub(1));
         while self.state == PassState::Reading {
-            // Fast multi-threaded synthesis path once past any fast-access prefix.
-            let in_fast_parallel = self.fast.is_some()
-                && self.fast_threads > 1
-                && (!fast || synthesis_start.is_some_and(|start| {
-                    self.source.first_packet_index() + self.source.consumed_packets() >= start
-                }));
-            if in_fast_parallel {
-                if !self.fast_synced
-                    && let Some(fast_dec) = &mut self.fast
-                {
-                    fast_dec.set_drc_state(self.decoder.metadata_state().drc.clone());
-                    self.fast_synced = true;
-                }
-                if self.pipeline.is_none()
-                    && let Some(fast_dec) = &self.fast
-                {
-                    self.pipeline = FastPipeline::start(fast_dec.worker(), self.fast_threads);
-                    if self.pipeline.is_none() {
-                        self.fast_threads = 1;
-                    }
-                }
-                if let Some(pipeline) = &mut self.pipeline {
-                    self.state = PassState::SourceFailed;
-                    let event = pipeline.next(&mut self.source, range, &mut self.stats.timings.read);
-                    match event {
-                        PipelineEvent::RangeEnd => {
-                            self.pipeline = None;
-                            self.state = PassState::RangeEnd;
-                            break;
-                        }
-                        PipelineEvent::Eof => {
-                            self.pipeline = None;
-                            self.state = PassState::Eof;
-                            break;
-                        }
-                        PipelineEvent::SourceError(err) => {
-                            self.pipeline = None;
-                            return Err(ReadError::Source(err));
-                        }
-                        PipelineEvent::Packet(item) => {
-                            let raw = item.raw_frame;
-                            self.state = PassState::DecodeFailed;
-                            if range.frames != 0 && raw / 1024 == range.raw_start / 1024 {
-                                on_output_start(&self.decoder);
-                            }
-                            let stats = &mut self.stats;
-                            stats.first_synthesis_packet.get_or_insert(item.index);
-                            let timer = Instant::now();
-                            let fast_dec = self.fast.as_mut().expect("active fast decoder");
-                            let (frame, recycled) = fast_dec
-                                .finish_prepared(item.prepared, &mut self.samples)
-                                .map_err(|error| ReadError::Decode {
-                                    error,
-                                    packet_index: Some(item.index),
-                                })?;
-                            pipeline.recycle(item.worker_id, recycled);
-                            let elapsed = timer.elapsed();
-                            self.state = PassState::Reading;
-                            stats.timings.synthesize += elapsed;
-                            stats.timings.packet += elapsed;
-                            stats.drc_payload_frames += frame.drc_payload_frames;
-                            stats.drc_missing_history_frames += frame.drc_missing_history_frames;
-                            stats.decoded_packets += 1;
-                            stats.warmup_packets += u64::from(raw + 1024 <= range.raw_start);
-                            stats.cpe_absent_packets += u64::from(frame.cpe_absent);
-                            stats.absent_elements += frame.absent_elements;
-                            stats.embedded_absent_elements += frame.embedded_absent_elements;
-                            stats.embedded_preroll_frames += frame.embedded_preroll_frames;
-                            stats.embedded_cpe_absent_frames += frame.embedded_cpe_absent;
-                            let first = raw.max(range.raw_start);
-                            let last = (raw + 1024).min(range.raw_end);
-                            if first < last {
-                                let from = (first - raw) as usize * channels;
-                                let n = (last - first) as usize * channels;
-                                out[..n].copy_from_slice(&self.samples[from..from + n]);
-                                stats.saved_frames += last - first;
-                                return Ok((last - first) as usize);
-                            }
-                            continue;
-                        }
-                    }
+            let scan = fast
+                && synthesis_start.is_none_or(|start| {
+                    self.source.first_packet_index() + self.source.consumed_packets() < start
+                });
+            if !scan && self.fast_threads > 1 && self.pipeline.is_none() {
+                let worker = self
+                    .decoder
+                    .fast()
+                    .expect("fast workers require fast precision")
+                    .worker();
+                self.pipeline = FastPipeline::start(worker, self.fast_threads);
+                if self.pipeline.is_none() {
+                    self.fast_threads = 1;
                 }
             }
-
-            let timer = Instant::now();
+            enum Input {
+                Raw(Packet),
+                Prepared(PreparedItem),
+            }
             self.state = PassState::SourceFailed;
-            let next = self.source.next_packet();
-            self.stats.timings.read += timer.elapsed();
-            let Some(packet) = next.map_err(ReadError::Source)? else {
-                self.state = PassState::Eof;
-                break;
+            let input = if let Some(pipeline) = &mut self.pipeline {
+                match pipeline.next(&mut self.source, range, &mut self.stats.timings.read) {
+                    PipelineEvent::Packet(item) => Input::Prepared(item),
+                    PipelineEvent::RangeEnd => {
+                        self.stop_pipeline()?;
+                        self.state = PassState::RangeEnd;
+                        break;
+                    }
+                    PipelineEvent::Eof => {
+                        self.stop_pipeline()?;
+                        self.state = PassState::Eof;
+                        break;
+                    }
+                    PipelineEvent::SourceError(err) => {
+                        self.pipeline = None;
+                        return Err(ReadError::Source(err));
+                    }
+                    PipelineEvent::WorkerFailed => {
+                        self.stop_pipeline()?;
+                        self.state = PassState::DecodeFailed;
+                        return Err(invalid("SQ decoder", "fast worker disconnected"));
+                    }
+                }
+            } else {
+                let timer = Instant::now();
+                let next = self.source.next_packet();
+                self.stats.timings.read += timer.elapsed();
+                let Some(packet) = next.map_err(ReadError::Source)? else {
+                    self.state = PassState::Eof;
+                    break;
+                };
+                if !range.drain_to_eof && packet.raw_frame >= range.raw_end {
+                    self.state = PassState::RangeEnd;
+                    break;
+                }
+                Input::Raw(packet)
             };
-            let raw = packet.raw_frame;
-            if !range.drain_to_eof && raw >= range.raw_end {
-                self.state = PassState::RangeEnd;
-                break;
-            }
+            let (index, raw) = match &input {
+                Input::Raw(p) => (p.index, p.raw_frame),
+                Input::Prepared(p) => (p.index, p.raw_frame),
+            };
             self.state = PassState::DecodeFailed;
             if range.frames != 0 && raw / 1024 == range.raw_start / 1024 {
                 on_output_start(&self.decoder);
@@ -482,12 +495,18 @@ impl<S: PacketSource> Reader<S> {
             let stats = &mut self.stats;
             let failed = |error| ReadError::Decode {
                 error,
-                packet_index: Some(packet.index),
+                packet_index: Some(index),
             };
-            if fast && synthesis_start.is_none_or(|start| packet.index < start) {
+            if let Input::Raw(packet) = &input
+                && fast
+                && synthesis_start.is_none_or(|start| index < start)
+            {
                 let timer = Instant::now();
-                let counts = self.decoder.advance(&packet.bytes).map_err(failed)?;
-                self.fast_synced = false;
+                let counts = match self.decoder.backend_mut() {
+                    BackendMut::Frozen(d) => d.advance(&packet.bytes),
+                    BackendMut::Fast(d) => d.advance(&packet.bytes),
+                }
+                .map_err(failed)?;
                 self.state = PassState::Reading;
                 stats.timings.scan += timer.elapsed();
                 stats.prefix_packets += 1;
@@ -499,30 +518,44 @@ impl<S: PacketSource> Reader<S> {
                 stats.drc_missing_history_frames += counts.drc_missing_history_frames;
                 continue;
             }
-            stats.first_synthesis_packet.get_or_insert(packet.index);
+            stats.first_synthesis_packet.get_or_insert(index);
             let timer = Instant::now();
-            let frame = if let Some(fast_dec) = &mut self.fast {
-                if !self.fast_synced {
-                    fast_dec.set_drc_state(self.decoder.metadata_state().drc.clone());
-                    self.fast_synced = true;
+            let frame = match (input, self.decoder.backend_mut()) {
+                (Input::Prepared(item), BackendMut::Fast(d)) => {
+                    let (frame, recycled) = d
+                        .finish_prepared(item.prepared, &mut self.samples)
+                        .map_err(failed)?;
+                    let commit = timer.elapsed();
+                    stats.timings.fast_prepare += item.prepare_time;
+                    stats.timings.fast_commit += commit;
+                    stats.timings.packet += item.prepare_time + commit;
+                    self.pipeline
+                        .as_ref()
+                        .expect("prepared packet has a worker")
+                        .recycle(item.worker_id, recycled);
+                    frame
                 }
-                let frame = fast_dec.decode(&packet.bytes, &mut self.samples).map_err(failed)?;
-                stats.timings.synthesize += timer.elapsed();
-                frame
-            } else {
-                let decoder = &mut self.decoder;
-                let samples = &mut self.samples;
-                let decoded = decoder.parse(&packet.bytes).and_then(|parsed| {
+                (Input::Raw(packet), BackendMut::Fast(d)) => {
+                    let frame = d.decode(&packet.bytes, &mut self.samples).map_err(failed)?;
+                    let elapsed = timer.elapsed();
+                    stats.timings.fast_single += elapsed;
+                    stats.timings.packet += elapsed;
+                    frame
+                }
+                (Input::Raw(packet), BackendMut::Frozen(d)) => {
+                    let parsed = d.parse(&packet.bytes).map_err(failed)?;
                     stats.timings.parse += timer.elapsed();
                     let render = Instant::now();
-                    let frame = decoder.synthesize(parsed, samples);
+                    let frame = d.synthesize(parsed, &mut self.samples).map_err(failed)?;
                     stats.timings.synthesize += render.elapsed();
+                    stats.timings.packet += timer.elapsed();
                     frame
-                });
-                decoded.map_err(failed)?
+                }
+                (Input::Prepared(_), BackendMut::Frozen(_)) => {
+                    unreachable!("only fast backends create workers")
+                }
             };
             self.state = PassState::Reading;
-            stats.timings.packet += timer.elapsed();
             stats.drc_payload_frames += frame.drc_payload_frames;
             stats.drc_missing_history_frames += frame.drc_missing_history_frames;
             stats.decoded_packets += 1;
@@ -586,8 +619,8 @@ impl<S: PacketSource> Reader<S> {
     /// did not need) and return the source, decoder and statistics.
     /// A failed decode requires a successful seek first; source errors are
     /// terminal and cannot be cleared by finishing.
-    pub fn finish(mut self) -> Result<(S, Decoder, Stats), ReadError<S::Error>> {
-        self.pipeline = None;
+    pub fn finish(mut self) -> Result<(S, D, Stats), ReadError<S::Error>> {
+        self.stop_pipeline()?;
         self.check_failed()?;
         let timer = Instant::now();
         self.source.verify_remaining().map_err(ReadError::Source)?;

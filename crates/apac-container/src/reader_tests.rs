@@ -18,7 +18,7 @@ fn open(
     let source = CafReader::new(Shared::new(&stream.file)).unwrap();
     Reader::open(source, start, frames, access).unwrap()
 }
-fn read_all<S: PacketSource>(reader: &mut Reader<S>) -> Vec<u32>
+fn read_all<S: PacketSource, D: ReaderBackend>(reader: &mut Reader<S, D>) -> Vec<u32>
 where
     S::Error: fmt::Debug,
 {
@@ -115,6 +115,7 @@ fn reads_equal_the_former_decode_loop_in_both_access_modes() {
 struct Probe<S: PacketSource> {
     inner: S,
     rewinds: usize,
+    read_error: Option<(u64, S::Error)>,
     rewind_error: Option<S::Error>,
     verification_error: Option<S::Error>,
     fast: bool,
@@ -128,6 +129,7 @@ impl<S: PacketSource> Probe<S> {
         Self {
             inner,
             rewinds: 0,
+            read_error: None,
             rewind_error: None,
             verification_error: None,
             fast: true,
@@ -165,6 +167,13 @@ impl<S: PacketSource> PacketSource for Probe<S> {
         self.fast && self.inner.supports_fast_access()
     }
     fn next_packet(&mut self) -> Result<Option<Packet>, S::Error> {
+        if self
+            .read_error
+            .as_ref()
+            .is_some_and(|(at, _)| *at == self.consumed_packets())
+        {
+            return Err(self.read_error.take().unwrap().1);
+        }
         self.inner.next_packet()
     }
     fn rewind(&mut self) -> Result<(), S::Error> {
@@ -671,4 +680,103 @@ fn fast_precision_reader_matches_frozen_across_streams_threads_and_seeks() {
     assert!(max_err < 1e-5, "seek max_err={max_err}");
     let (src, _, _) = fast.finish().unwrap();
     assert!(src.summary().verified);
+}
+
+#[test]
+fn prefetched_source_errors_survive_finish_and_seek() {
+    let stream = &streams()[0];
+    let error = Error::new("test source", "one-shot read error");
+    for seek in [false, true] {
+        let mut source = probe(stream);
+        source.read_error = Some((1, error.clone()));
+        let mut r =
+            Reader::open_with_precision(source, None, None, Access::Sequential, Precision::Fast, 2)
+                .unwrap();
+        let mut pcm = vec![0.0; 1024 * r.decoder().info().channel_count as usize];
+        assert!(r.read(&mut pcm).unwrap() > 0);
+        assert!(r.source().read_error.is_none());
+        if seek {
+            assert_eq!(r.seek(0), Err(ReadError::Source(error.clone())));
+            assert_eq!(r.source().rewinds, 0);
+            assert!(matches!(r.read(&mut pcm), Err(ReadError::Invalid { .. })));
+            assert!(matches!(r.finish(), Err(ReadError::Invalid { .. })));
+        } else {
+            assert_eq!(r.finish().err().unwrap(), ReadError::Source(error.clone()));
+        }
+    }
+}
+
+#[test]
+fn fast_forward_seek_reuses_the_committed_in_band_drc_configuration() {
+    // An ordinary stereo DRC cookie, followed by a packet switching to
+    // constant gain (profile 3). The short packets reuse that configuration.
+    let hex = |s: &str| {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let cookie =
+        hex("00000028646170610000000008007c0180040420001200ca00f2de6001088020920fc40000000000");
+    let mut packets = vec![hex("40e5bcc002110041e41f8000000000")];
+    packets.extend(vec![hex("4000"); 5]);
+    let file = caf(&cookie, &packets).unwrap();
+    let open = |start, threads| {
+        Reader::open_with_precision(
+            CafReader::new(Shared::new(&file)).unwrap(),
+            start,
+            None,
+            Access::Fast,
+            Precision::Fast,
+            threads,
+        )
+        .unwrap()
+    };
+    for threads in [1, 4] {
+        let mut r = open(None, threads);
+        let mut out = [0.0; 2048];
+        assert!(r.read(&mut out).unwrap() > 0);
+        r.seek(4096).unwrap();
+        let mut fresh = open(Some(4096), threads);
+        let pcm = read_all(&mut r);
+        assert!(!pcm.is_empty());
+        assert_eq!(pcm, read_all(&mut fresh));
+        assert_eq!(
+            format!("{:?}", r.decoder().metadata_state().drc),
+            format!("{:?}", fresh.decoder().metadata_state().drc)
+        );
+    }
+}
+
+#[test]
+fn finished_fast_reader_can_continue_with_its_committed_overlap() {
+    let stream = streams()
+        .into_iter()
+        .find(|s| matches!(s.kind, StreamKind::Channels))
+        .unwrap();
+    let mut reference = FastDecoder::from_cookie(&stream.cookie).unwrap();
+    let mut expected = vec![0.0; 1024 * reference.info().channel_count as usize];
+    reference.decode(&stream.packets[0], &mut expected).unwrap();
+    reference.decode(&stream.packets[1], &mut expected).unwrap();
+    for threads in [1, 4] {
+        let mut reader = Reader::open_with_precision(
+            CafReader::new(Shared::new(&stream.file)).unwrap(),
+            None,
+            None,
+            Access::Sequential,
+            Precision::Fast,
+            threads,
+        )
+        .unwrap();
+        let mut out = vec![0.0; expected.len()];
+        assert!(reader.read(&mut out).unwrap() > 0);
+        let (_, mut decoder, _) = reader.finish().unwrap();
+        assert!(matches!(decoder, ReaderDecoder::Fast(_)));
+        decoder.decode(&stream.packets[1], &mut out).unwrap();
+        assert!(
+            out.iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }

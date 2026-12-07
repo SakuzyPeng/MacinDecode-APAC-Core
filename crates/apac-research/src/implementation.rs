@@ -179,11 +179,15 @@ pub fn support_scope(decoder: &Decoder) -> &'static str {
             _ => "hoa3_ambient16_sq_drc_off",
         };
     }
-    if decoder.info().channel_count == 16 {
+    discrete_scope(decoder.info())
+}
+
+fn discrete_scope(info: apac_core::StreamInfo<'_>) -> &'static str {
+    if info.channel_count == 16 {
         "single_asc_916_sq_drc_off"
-    } else if matches!(decoder.info().channel_count, 12 | 24) {
+    } else if matches!(info.channel_count, 12 | 24) {
         "single_asc_714_222_sq_drc_off"
-    } else if decoder.info().kind == StreamKind::Channels {
+    } else if info.kind == StreamKind::Channels {
         "single_asc_mono_51_71_sq_drc_off"
     } else {
         "stereo_sq_drc_off_neutral_scene_asp"
@@ -194,6 +198,49 @@ pub fn hoa_numeric_profile(decoder: &Decoder) -> Option<&'static str> {
         return Some("apac-hoa-shared-configuration-math-v1");
     }
     decoder.hoa().map(|c| c.numeric_profile())
+}
+
+/// Identities of the algorithms used for this export. TNS uses the same
+/// Float64 coefficients and recurrence in both precision modes.
+pub(crate) struct Profiles {
+    pub backend: &'static str,
+    pub state: &'static str,
+    pub scope: &'static str,
+    pub sq: &'static str,
+    pub cac: &'static str,
+    pub qualification: &'static str,
+    pub channel_layout: Option<&'static str>,
+    pub hoa_numeric: Option<&'static str>,
+}
+impl Profiles {
+    pub fn for_decoder(decoder: &apac_container::ReaderDecoder) -> Self {
+        match decoder {
+            apac_container::ReaderDecoder::Frozen(d) => Self {
+                backend: backend(d),
+                state: state_profile(d),
+                scope: support_scope(d),
+                sq: identity::NUMERIC_PROFILE,
+                cac: identity::CAC_NUMERIC_PROFILE,
+                qualification: QUALIFICATION,
+                channel_layout: channel_layout_profile(d),
+                hoa_numeric: hoa_numeric_profile(d),
+            },
+            apac_container::ReaderDecoder::Fast(d) => Self {
+                backend: "rust_discrete_sq_drc_off_fast_f32_v2",
+                state: if d.info().kind == StreamKind::Stereo {
+                    identity::PACKET_STATE_PROFILE
+                } else {
+                    identity::CHANNEL_STATE_PROFILE
+                },
+                scope: discrete_scope(d.info()),
+                sq: apac_core::FAST_NUMERIC_PROFILE,
+                cac: "apac-cac-fast-f32-v1",
+                qualification: "approximate_float32",
+                channel_layout: d.transport().channel_layout_profile(),
+                hoa_numeric: None,
+            },
+        }
+    }
 }
 
 #[cfg(test)]

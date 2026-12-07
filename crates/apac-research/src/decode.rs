@@ -5,7 +5,7 @@ use crate::{
 };
 use crate::{implementation, input::Input, packets::ReplayRange};
 pub use apac_container::PcmFormat;
-use apac_container::{Access, PacketSource, PcmSpec, Reader};
+use apac_container::{Access, PacketSource, PcmSpec, Reader, ReaderDecoder};
 use apac_core::{Decoder, Precision};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Instant};
@@ -82,24 +82,9 @@ pub fn parse_input_layout(value: &str) -> Result<ChannelLayout> {
     ))
 }
 
-fn drc_metadata_sha256(drc: &apac_core::inspect::DrcState) -> String {
-    let mut value = json!({"channels":drc.channels,"configuration":drc.configuration,"previous_nodes":drc.previous_nodes});
-    if !drc.previous_sequences.is_empty() {
-        value["previous_sequences"] = json!(drc.previous_sequences);
-    }
-    if drc.shared_syntax_used {
-        value["shared_drc_syntax_profile"] = json!(crate::identity::HOA_SHARED_DRC_PROFILE);
-    }
-    if let Some(graph) = &drc.scene_graph {
-        value["scene_graph"] = json!(graph);
-    }
-    sha256(&serde_json::to_vec(&value).expect("finite metadata"))
-}
-
 /// `metadata_after_processing_sha256`: the SHA-256 of the committed DRC, scene
 /// graph and composite/HOA state as a key-sorted JSON object.
-pub(crate) fn metadata_sha256(decoder: &Decoder) -> String {
-    let state = decoder.metadata_state();
+fn metadata_sha256(state: apac_core::inspect::MetadataState<'_>) -> String {
     let drc = state.drc;
     let mut value = json!({"channels":drc.channels,"configuration":drc.configuration,"previous_nodes":drc.previous_nodes});
     if !drc.previous_sequences.is_empty() {
@@ -229,7 +214,6 @@ fn decode_with_access(
         options.threads,
     )?;
     let fast_active = reader.fast_active();
-    let fast_threads = reader.fast_threads();
     let table = info
         .packet_table
         .value
@@ -237,9 +221,6 @@ fn decode_with_access(
         .expect("checked by the reader");
     let range = ReplayRange::from(*reader.range());
     let channels = reader.decoder().info().channel_count;
-    let backend = implementation::backend(reader.decoder());
-    let state_profile = implementation::state_profile(reader.decoder());
-    let support_scope = implementation::support_scope(reader.decoder());
     let spec = PcmSpec {
         sample_rate: u32::try_from(reader.decoder().info().sample_rate_hz)
             .map_err(|_| Error::new("PCM output", "sample rate exceeds container range"))?,
@@ -253,7 +234,7 @@ fn decode_with_access(
     loop {
         let frames = reader.read_with(&mut samples, |decoder| {
             if access.is_some() {
-                state_before_output = Some(metadata_sha256(decoder));
+                state_before_output = Some(metadata_sha256(decoder.metadata_state()));
             }
         })?;
         if frames == 0 {
@@ -261,23 +242,16 @@ fn decode_with_access(
         }
         output.write_samples(&samples[..frames * channels as usize])?;
     }
-    let fast_drc = reader.fast_decoder().map(|f| f.drc_state().clone());
+    let fast_threads = reader.fast_threads();
     let (bundle, decoder, stats) = reader.finish()?;
-    let numeric_profile = if fast_active {
-        apac_core::FAST_NUMERIC_PROFILE
-    } else {
-        crate::identity::NUMERIC_PROFILE
+    let profiles = implementation::Profiles::for_decoder(&decoder);
+    let frozen = match &decoder {
+        ReaderDecoder::Frozen(d) => Some(d.as_ref()),
+        ReaderDecoder::Fast(_) => None,
     };
-    let drc_shared_used = fast_drc
-        .as_ref()
-        .map_or(decoder.metadata_state().drc.shared_syntax_used, |d| {
-            d.shared_syntax_used
-        });
-    let final_metadata_sha256 = || {
-        fast_drc
-            .as_ref()
-            .map_or_else(|| metadata_sha256(&decoder), drc_metadata_sha256)
-    };
+    let composite = frozen.and_then(Decoder::composite);
+    let hoa = frozen.and_then(Decoder::hoa);
+    let drc_shared_used = decoder.metadata_state().drc.shared_syntax_used;
     let saved = stats.saved_frames;
     if saved != range.frames {
         return Err(Error::new("SQ decoder", "incomplete PCM frame range"));
@@ -318,11 +292,7 @@ fn decode_with_access(
         interleaved: true,
         sample_rate: info.format.sample_rate,
         channels,
-        layout: if decoder.composite().is_some()
-            || decoder
-                .hoa()
-                .is_some_and(|c| c.shared_configuration_enabled())
-        {
+        layout: if composite.is_some() || hoa.is_some_and(|c| c.shared_configuration_enabled()) {
             Property::known(decoder.info().layout.clone())
         } else {
             info.layout
@@ -339,22 +309,22 @@ fn decode_with_access(
         decoder_settings: BTreeMap::from([(
             "implementation".into(),
             Property::known(json!({
-                "backend":backend,
-                "packet_state_profile":state_profile,
-                "support_scope":support_scope,
+                "backend":profiles.backend,
+                "packet_state_profile":profiles.state,
+                "support_scope":profiles.scope,
                 "drc_processing":"off", "loudness_normalization":"off",
                 "drc_rules_version":crate::identity::DRC_RULES_VERSION,
                 "drc_codebook_sha256":crate::identity::drc_codebook_sha256(),
                 "drc_payloads_complete":true,
-                "numeric_profile":numeric_profile,
-                "cac_numeric_profile":crate::identity::CAC_NUMERIC_PROFILE,
+                "numeric_profile":profiles.sq,
+                "cac_numeric_profile":profiles.cac,
                 "cac_tables_sha256":crate::identity::cac_math_sha256(),
                 "tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,
                 "tns_tables_sha256":crate::identity::tns_math_sha256(),
                 "bwe2_numeric_profile":crate::identity::BWE2_NUMERIC_PROFILE,
                 "bwe2_format_sha256":crate::identity::bwe2_format_sha256(),
                 "bwe2_tables_sha256":crate::identity::bwe2_math_sha256(),
-                "qualification":implementation::QUALIFICATION,
+                "qualification":profiles.qualification,
                 "compiler":env!("APAC_BUILD_RUSTC"),
                 "debug_assertions":cfg!(debug_assertions),
                 "tables_sha256":crate::identity::numeric_tables_sha256()
@@ -362,7 +332,7 @@ fn decode_with_access(
         )]),
         all_finite: true,
     };
-    if let Some(profile) = implementation::channel_layout_profile(&decoder) {
+    if let Some(profile) = profiles.channel_layout {
         pcm.decoder_settings
             .get_mut("implementation")
             .unwrap()
@@ -370,7 +340,7 @@ fn decode_with_access(
             .as_mut()
             .unwrap()["channel_layout_profile"] = json!(profile);
     }
-    if let Some(profile) = implementation::hoa_numeric_profile(&decoder) {
+    if let Some(profile) = profiles.hoa_numeric {
         pcm.decoder_settings
             .get_mut("implementation")
             .unwrap()
@@ -378,7 +348,7 @@ fn decode_with_access(
             .as_mut()
             .unwrap()["hoa_numeric_profile"] = json!(profile);
     }
-    if let Some(components) = decoder.components() {
+    if let Some(components) = composite.map(|c| c.components()) {
         let value = pcm
             .decoder_settings
             .get_mut("implementation")
@@ -390,7 +360,7 @@ fn decode_with_access(
         value["components"] = json!(components);
         value["hoa_shared_config_format_sha256"] =
             json!(crate::identity::hoa_shared_config_format_sha256());
-        if let Some(context) = decoder.composite()
+        if let Some(context) = composite
             && !context.additional_components().is_empty()
         {
             value["additional_components"] = json!(context.additional_components());
@@ -418,7 +388,7 @@ fn decode_with_access(
         value["shared_drc_syntax_profile"] = json!(crate::identity::HOA_SHARED_DRC_PROFILE);
         value["shared_drc_format_sha256"] = json!(crate::identity::hoa_shared_drc_format_sha256());
     }
-    if let Some(context) = decoder.hoa() {
+    if let Some(context) = hoa {
         let value = pcm
             .decoder_settings
             .get_mut("implementation")
@@ -488,7 +458,7 @@ fn decode_with_access(
             value["hoa_level_id"] = json!(context.level_id());
         }
     }
-    if let Some(context) = decoder.hoa()
+    if let Some(context) = hoa
         && context.ambient_count_extended()
     {
         let value = pcm
@@ -501,7 +471,7 @@ fn decode_with_access(
         value["hoa_ambient_component_count"] = json!(context.ambient_components());
         value["hoa_ambient_count_profile"] = json!("apac-hoa-ambient-counts-v1");
     }
-    if decoder.hoa().is_some_and(|c| c.salient_components() != 0) {
+    if hoa.is_some_and(|c| c.salient_components() != 0) {
         let value = pcm
             .decoder_settings
             .get_mut("implementation")
@@ -509,7 +479,7 @@ fn decode_with_access(
             .value
             .as_mut()
             .unwrap();
-        let context = decoder.hoa().unwrap();
+        let context = hoa.unwrap();
         if context.quantization_extended() {
             value["hoa_salient_quantization_bits"] = json!(context.quantization_bits());
             value["hoa_salient_quantization_profile"] = json!("apac-hoa-salient-quantization-v1");
@@ -542,13 +512,13 @@ fn decode_with_access(
             ));
         }
         value["hoa_tables_sha256"] = json!(crate::identity::hoa_salient_math_sha256());
-        if let Some(context) = decoder.hoa()
+        if let Some(context) = hoa
             && (context.ambient_components() != 0 || context.dynamic_selection_enabled())
         {
             value["hoa_descriptor_numeric_profile"] = json!(context.descriptor_numeric_profile());
         }
     }
-    if decoder.hoa().is_some_and(|c| c.static_ambient_enabled()) {
+    if hoa.is_some_and(|c| c.static_ambient_enabled()) {
         let value = pcm
             .decoder_settings
             .get_mut("implementation")
@@ -559,7 +529,7 @@ fn decode_with_access(
         value["hoa_ambient_format_sha256"] = json!(crate::identity::hoa_ambient_format_sha256());
         value["hoa_ambient_tables_sha256"] = json!(crate::identity::hoa_ambient_math_sha256());
     }
-    if let Some(context) = decoder.hoa()
+    if let Some(context) = hoa
         && context.dynamic_selection_enabled()
     {
         let value = pcm
@@ -595,7 +565,7 @@ fn decode_with_access(
                 json!(crate::identity::HOA_DYNAMIC_SUBBAND_PROFILE);
         }
     }
-    if let Some(context) = decoder.hoa()
+    if let Some(context) = hoa
         && context.ambient_combination() == crate::inspect::AmbientCombination::Add
     {
         let value = pcm
@@ -608,8 +578,7 @@ fn decode_with_access(
         value["hoa_ambient_combination"] = json!(context.ambient_combination());
         value["hoa_recovery_numeric_profile"] = json!(context.recovery_numeric_profile());
     }
-    if let Some((counts, method)) = decoder
-        .hoa()
+    if let Some((counts, method)) = hoa
         .and_then(|c| {
             Some((
                 c.salient_component_configurations()
@@ -620,7 +589,7 @@ fn decode_with_access(
             ))
         })
         .filter(|(counts, method)| {
-            *counts != [4; 5] || *method != 0 || !decoder.hoa().unwrap().spatial_controls().flag_f
+            *counts != [4; 5] || *method != 0 || !hoa.unwrap().spatial_controls().flag_f
         })
     {
         let value = pcm
@@ -633,7 +602,7 @@ fn decode_with_access(
         value["hoa_salient_subband_counts"] = json!(counts);
         value["hoa_salient_subband_profile"] = json!(crate::identity::HOA_SALIENT_SUBBAND_PROFILE);
         value["hoa_salient_subband_format_sha256"] =
-            json!(if decoder.hoa().unwrap().spatial_controls().flag_f {
+            json!(if hoa.unwrap().spatial_controls().flag_f {
                 crate::identity::hoa_salient_subbands_format_sha256(method)
             } else {
                 crate::identity::hoa_spatial_controls_format_sha256()
@@ -644,8 +613,8 @@ fn decode_with_access(
                 json!(crate::identity::HOA_SALIENT_PARTITION_PROFILE);
         }
     }
-    let mut report = json!({"schema_version":SCHEMA_VERSION,"complete":true,"numeric_profile":numeric_profile,"cac_numeric_profile":crate::identity::CAC_NUMERIC_PROFILE,"tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,"tns_tables_sha256":crate::identity::tns_math_sha256(),"bwe2_numeric_profile":crate::identity::BWE2_NUMERIC_PROFILE,"bwe2_format_sha256":crate::identity::bwe2_format_sha256(),"bwe2_tables_sha256":crate::identity::bwe2_math_sha256(),"numerical_qualification":implementation::QUALIFICATION,"backend":backend,"native_apis_used":false,
-        "packet_state_profile":state_profile,
+    let mut report = json!({"schema_version":SCHEMA_VERSION,"complete":true,"numeric_profile":profiles.sq,"cac_numeric_profile":profiles.cac,"tns_numeric_profile":crate::identity::TNS_NUMERIC_PROFILE,"tns_tables_sha256":crate::identity::tns_math_sha256(),"bwe2_numeric_profile":crate::identity::BWE2_NUMERIC_PROFILE,"bwe2_format_sha256":crate::identity::bwe2_format_sha256(),"bwe2_tables_sha256":crate::identity::bwe2_math_sha256(),"numerical_qualification":profiles.qualification,"backend":profiles.backend,"native_apis_used":false,
+        "packet_state_profile":profiles.state,
         "drc_processing":"off","loudness_normalization":"off",
         "drc_rules_version":crate::identity::DRC_RULES_VERSION,
         "drc_payloads_complete":true,"drc_payload_frames":drc_frames,
@@ -655,16 +624,16 @@ fn decode_with_access(
         "embedded_preroll_frames":embedded_frames,"embedded_cpe_absent_frames":embedded_absent,
         "raw_frames_decoded":decoded_packets*1024,
         "input":bundle.report(),"range":range,"saved_frames":saved,"tail_policy":"no implicit flush or added frames"});
-    if let Some(profile) = implementation::channel_layout_profile(&decoder) {
+    if let Some(profile) = profiles.channel_layout {
         report["channel_layout_profile"] = json!(profile);
     }
-    if channels != 2 || decoder.composite().is_some() {
+    if channels != 2 || composite.is_some() {
         report["channel_count"] = json!(channels);
         report["channel_layout"] = json!(decoder.info().layout);
         report["absent_elements"] = json!(absent_elements);
         report["embedded_absent_elements"] = json!(embedded_absent_elements);
     }
-    if let Some(profile) = implementation::hoa_numeric_profile(&decoder) {
+    if let Some(profile) = profiles.hoa_numeric {
         report["hoa_numeric_profile"] = json!(profile);
     }
     if fast_active {
@@ -672,21 +641,32 @@ fn decode_with_access(
         report["fast_threads"] = json!(fast_threads);
     }
     if let Some(mode) = access {
-        let profile = if implementation::hoa_numeric_profile(&decoder).is_some() {
+        let profile = if profiles.hoa_numeric.is_some() {
             implementation::HOA_ACCESS_PROFILE
         } else {
             implementation::ACCESS_PROFILE
         };
+        let mut stage_times = json!({
+            "initial_verification":preparation_seconds,"read_and_final_verification":read_seconds,
+            "prefix_scan":scan_seconds,"packet_decode_and_synthesis":synthesis_seconds,
+            "total":total_timer.elapsed().as_secs_f64()
+        });
+        if fast_active {
+            stage_times["worker_preparation_sum"] = json!(seconds(timings.fast_prepare));
+            stage_times["ordered_commit"] = json!(seconds(timings.fast_commit));
+            stage_times["calling_thread_decode"] = json!(seconds(timings.fast_single));
+        } else {
+            stage_times["full_decode_parse"] = json!(full_parse_seconds);
+            stage_times["synthesis"] = json!(render_seconds);
+        }
         report["access"] = json!({"profile":profile,"mode":mode,
             "verification_scope":"full_input","prefix_scanned_packets":prefix_packets,
             "prefix_scanned_frames":prefix_frames,"prefix_numeric_packets":numeric_prefix_packets,
             "prefix_numeric_elements":numeric_prefix_elements,"prefix_bounded_elements":bounded_prefix_elements,
             "synthesized_packets":decoded_packets,"synthesis_start_packet":first_synthesis_packet,
             "external_warmup_packets":warmup_packets,"metadata_before_output_sha256":state_before_output,
-            "metadata_after_processing_sha256":final_metadata_sha256(),
-            "timings_seconds":{"initial_verification":preparation_seconds,"read_and_final_verification":read_seconds,
-                "prefix_scan":scan_seconds,"full_decode_parse":full_parse_seconds,"synthesis":render_seconds,
-                "packet_decode_and_synthesis":synthesis_seconds,"total":total_timer.elapsed().as_secs_f64()}});
+            "metadata_after_processing_sha256":metadata_sha256(decoder.metadata_state()),
+            "timings_seconds":stage_times});
     }
     output.complete(&mut report, &pcm)?;
     Ok(report)

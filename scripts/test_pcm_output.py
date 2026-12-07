@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from portable_tools import required_binary
+import drc_vectors as drc
 import channel_vectors as channels
 import hoa_vectors as hoa
 import hoa_shared_vectors as shared
@@ -126,6 +127,62 @@ class PcmOutputTests(unittest.TestCase):
         self.assertNotIn('experimental', report)
         self.assertNotIn('experimental', report['pcm']['decoder_settings']['implementation']['value'])
         return (target/'pcm.f32le').read_bytes(), report
+
+    def test_fast_reports_committed_drc_profiles_and_worker_times(self):
+        rate = 48000
+        cookie = drc.cookie(rate)
+        changes = [dict(header=True, metadata_only=True, loudness_value=47, gains=[5])]
+        changes += [dict(gains=[value]) for value in (12, 14, 22, 30, 8)]
+        packets = [drc.packet(dict(absent=True, drc=change), rate)[0] for change in changes]
+        source = self.path('.caf')
+        source.write_bytes(caf(cookie, packets, rate)[0])
+        for start, access in ((3072, 'sequential'), (3072, 'fast'), (6144, 'fast')):
+            args = ('--access', access, '--start-frame', start)
+            _, _, _, ref = self.export(source, 'wav', *args)
+            for threads in (1, 4):
+                with self.subTest(start=start, access=access, threads=threads):
+                    _, report = self.raw(source, *args, '--fast', '--threads', threads)
+                    self.assertEqual(report['fast_threads'], threads)
+                    for key in ('metadata_before_output_sha256', 'metadata_after_processing_sha256'):
+                        self.assertEqual(report['access'][key], ref['access'][key])
+                    settings = report['pcm']['decoder_settings']['implementation']['value']
+                    for key, expected in (
+                        ('numeric_profile', 'apac-sq-fast-f32-v2'),
+                        ('backend', 'rust_discrete_sq_drc_off_fast_f32_v2'),
+                        ('cac_numeric_profile', 'apac-cac-fast-f32-v1'),
+                        ('tns_numeric_profile', ref['tns_numeric_profile']),
+                    ):
+                        self.assertEqual(report[key], expected)
+                        self.assertEqual(settings[key], expected)
+                    self.assertEqual(report['numerical_qualification'], 'approximate_float32')
+                    self.assertEqual(settings['qualification'], report['numerical_qualification'])
+                    times = report['access']['timings_seconds']
+                    parts = [times[key] for key in ('worker_preparation_sum', 'ordered_commit', 'calling_thread_decode')]
+                    self.assertAlmostEqual(times['packet_decode_and_synthesis'], sum(parts), places=8)
+                    self.assertNotIn('full_decode_parse', times)
+                    self.assertNotIn('synthesis', times)
+                    if start == 6144:
+                        self.assertEqual(report['access']['prefix_scanned_packets'], len(packets))
+                        self.assertEqual(parts, [0, 0, 0])
+                    elif threads == 1:
+                        self.assertEqual(parts[:2], [0, 0])
+                        self.assertGreater(parts[2], 0)
+                    else:
+                        self.assertGreater(min(parts[:2]), 0)
+                        self.assertEqual(parts[2], 0)
+
+    def test_fast_request_on_hoa_preserves_frozen_report_and_pcm(self):
+        source = self.path('.caf')
+        packets = [hoa.packet({})[0]] * 2
+        source.write_bytes(caf(hoa.cookie(), packets, channels=16, layout_tag=(190 << 16) | 16)[0])
+        ref_pcm, ref = self.raw(source, '--access', 'sequential')
+        pcm, report = self.raw(source, '--access', 'sequential', '--fast', '--threads', 4)
+        self.assertEqual(pcm, ref_pcm)
+        for key in ('backend', 'numeric_profile', 'numerical_qualification', 'cac_numeric_profile', 'tns_numeric_profile'):
+            self.assertEqual(report[key], ref[key])
+        self.assertNotIn('precision', report)
+        self.assertNotIn('fast_threads', report)
+        self.assertEqual(report['access']['timings_seconds'].keys(), ref['access']['timings_seconds'].keys())
 
     def test_all_three_inputs_preserve_samples_and_ranges_in_every_container(self):
         for kind in ('caf', 'm4a', 'bundle'):

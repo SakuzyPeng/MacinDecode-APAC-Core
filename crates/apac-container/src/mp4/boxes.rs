@@ -235,7 +235,7 @@ pub(super) fn scan(file: &mut impl Source, mode: OpenMode) -> Result<Structure> 
     children(file, 0, bytes, b"root", &mut state, &mut hash)?;
     for tag in [
         b"ftyp", b"moov", b"mvhd", b"trak", b"tkhd", b"mdia", b"mdhd", b"hdlr", b"smhd", b"dref",
-        b"elst", b"stsd", b"stsz", b"stsc", b"stts",
+        b"stsd", b"stsz", b"stsc", b"stts",
     ] {
         state.get(tag)?;
     }

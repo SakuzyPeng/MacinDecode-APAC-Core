@@ -101,11 +101,16 @@ impl Mp4Input {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        let (timeline_source, edit_duration) = if s.boxes.contains_key(b"elst") {
+            ("single_elst", Some(s.edit_duration))
+        } else {
+            ("full_media", None)
+        };
         let mut report = json!({"kind":"mp4","profile":MP4_PROFILE,"brands":{"major":s.brands.major,"minor_version":s.brands.minor_version,"compatible":s.brands.compatible},"track_id":s.track_id,
             "sample_entry":{"version":0,"channelcount":2,"samplesize":16,"sample_rate":f64::from(s.sample_entry_rate)},
             "format":info.format,"layout_source":"cookie","layout":info.layout.value,
             "packet_count":info.packet_count.value,"packet_table":info.packet_table.value,
-            "timeline":{"source":"single_elst","movie_timescale":s.movie_timescale,"media_timescale":info.format.sample_rate as u32,"edit_duration":s.edit_duration,"rounding":"exact_integral_frames"},
+            "timeline":{"source":timeline_source,"movie_timescale":s.movie_timescale,"media_timescale":info.format.sample_rate as u32,"edit_duration":edit_duration,"rounding":"exact_integral_frames"},
             "file_bytes":s.file_bytes,"boxes":ranges,"mdat_count":s.mdat_count,"skipped_boxes":s.skipped_boxes,
             "sample_group_box_counts":{"sgpd":s.sgpd_count,"sbgp":s.sbgp_count},
             "metadata_sha256":s.metadata_sha256,"cookie_sha256":sha256(&self.reader.track().cookie),"audio_sha256":s.audio_sha256,"packets_sha256":s.packets_sha256,

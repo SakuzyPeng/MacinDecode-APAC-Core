@@ -45,6 +45,49 @@ impl Temp {
     }
 }
 #[test]
+fn no_edits_present_the_whole_media_at_its_own_timescale() {
+    let temp = Temp::new();
+    let boxes = temp.open().summary().boxes;
+    temp.0.change(boxes[b"edts"].offset + 4, b"free");
+    // 2048 movie ticks at 24 kHz describe 4096 frames at 48 kHz.
+    temp.0
+        .change(boxes[b"mvhd"].data_offset + 12, &24000u32.to_be_bytes());
+    let durations = [
+        boxes[b"mvhd"].data_offset + 16,
+        boxes[b"tkhd"].data_offset + 20,
+    ];
+    for at in durations {
+        temp.0.change(at, &2048u32.to_be_bytes());
+    }
+    let mut reader = temp.open();
+    reader.verify_remaining().unwrap();
+    for mode in [OpenMode::Verified, OpenMode::Playback] {
+        let h = header(&mut temp.0.clone(), mode).unwrap();
+        assert_eq!(h.track.table.valid_frames, 4096);
+        assert_eq!(h.track.table.priming_frames, 0);
+        assert_eq!(h.track.table.remainder_frames, 0);
+    }
+    // Shorter movie/track durations cannot silently trim unedited media.
+    for at in durations {
+        temp.0.change(at, &2047u32.to_be_bytes());
+    }
+    for mode in [OpenMode::Verified, OpenMode::Playback] {
+        assert!(header(&mut temp.0.clone(), mode).is_err());
+    }
+}
+
+#[test]
+fn an_edit_container_without_its_list_is_still_rejected() {
+    let temp = Temp::new();
+    let elst = temp.open().summary().boxes[b"elst"];
+    temp.0.change(elst.offset + 4, b"free");
+    for mode in [OpenMode::Verified, OpenMode::Playback] {
+        let err = header(&mut temp.0.clone(), mode).err().unwrap();
+        assert_eq!(err.position.unwrap().chunk_type, "elst");
+    }
+}
+
+#[test]
 fn stream_and_verify() {
     let temp = Temp::new();
     let mut reader = temp.open();

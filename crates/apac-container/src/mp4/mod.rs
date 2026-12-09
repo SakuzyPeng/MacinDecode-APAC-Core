@@ -173,8 +173,8 @@ pub struct Mp4Summary {
     pub sample_entry_rate: u32,
     /// The movie timescale (`mvhd`).
     pub movie_timescale: u32,
-    /// The single edit's duration, in movie timescale units; it equals the
-    /// movie and track durations.
+    /// Presentation duration in movie timescale units, including the full
+    /// track when there is no edit list.
     pub edit_duration: u64,
     /// File length in bytes.
     pub file_bytes: u64,
@@ -297,19 +297,30 @@ pub(crate) fn header(file: &mut impl Source, mode: OpenMode) -> Result<Header> {
     let channels = context.channel_count();
     let (movie_timescale, movie_duration) = clock(file, structure.get(b"mvhd")?, true)?;
     let (media_timescale, media_duration) = clock(file, structure.get(b"mdhd")?, false)?;
-    let (track_id, track_duration) = track(file, structure.get(b"tkhd")?)?;
-    let elst = structure.get(b"elst")?;
-    let (edit_duration, priming) = edit(file, elst)?;
+    let tkhd = structure.get(b"tkhd")?;
+    let (track_id, track_duration) = track(file, tkhd)?;
+    // Without an edit list the whole media timeline is presented from zero.
+    // An explicit edit container must still contain a supported edit list.
+    let (timeline, edit_duration, priming) = if structure.boxes.contains_key(b"edts") {
+        let elst = structure.get(b"elst")?;
+        let (duration, start) = edit(file, elst)?;
+        (elst, duration, start)
+    } else {
+        (tkhd, track_duration, 0)
+    };
     if media_timescale != rate || movie_duration != edit_duration || track_duration != edit_duration
     {
-        return Err(elst.error("movie/track/edit duration or media timescale disagrees"));
+        return Err(timeline.error("movie/track/edit duration or media timescale disagrees"));
     }
     let converted = u128::from(edit_duration) * u128::from(rate);
     if converted % u128::from(movie_timescale) != 0 {
-        return Err(elst.error("edit duration is not an integral audio frame count"));
+        return Err(timeline.error("edit duration is not an integral audio frame count"));
     }
     let valid = u64::try_from(converted / u128::from(movie_timescale))
-        .map_err(|_| elst.error("edit duration overflow"))?;
+        .map_err(|_| timeline.error("edit duration overflow"))?;
+    if timeline.tag == *b"tkhd" && valid != media_duration {
+        return Err(timeline.error("unedited track duration disagrees with media duration"));
+    }
     let index = Index::open(file, &structure, mode)?;
     let total = u64::from(index.count) * 1024;
     if media_duration != total {
@@ -320,14 +331,14 @@ pub(crate) fn header(file: &mut impl Source, mode: OpenMode) -> Result<Header> {
     let remainder = total
         .checked_sub(priming)
         .and_then(|v| v.checked_sub(valid))
-        .ok_or_else(|| elst.error("edit lies outside the media timeline"))?;
+        .ok_or_else(|| timeline.error("edit lies outside the media timeline"))?;
     let table = PacketTable {
         valid_frames: i64::try_from(valid)
-            .map_err(|_| elst.error("valid frame count exceeds supported range"))?,
+            .map_err(|_| timeline.error("valid frame count exceeds supported range"))?,
         priming_frames: i32::try_from(priming)
-            .map_err(|_| elst.error("priming exceeds supported range"))?,
+            .map_err(|_| timeline.error("priming exceeds supported range"))?,
         remainder_frames: i32::try_from(remainder)
-            .map_err(|_| elst.error("remainder exceeds supported range"))?,
+            .map_err(|_| timeline.error("remainder exceeds supported range"))?,
     };
     let track = Track {
         sample_rate: f64::from(rate),

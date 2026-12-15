@@ -329,8 +329,20 @@ fn advance_both(
     decoder: &mut Decoder,
     scanner: &mut crate::PacketScanner,
     packet: &[u8],
-) {
+) -> Result<AdvanceInfo> {
     let expected = reference.advance(packet);
+    // advance_scanned retries incomplete scans in order. A broken HOA scan
+    // could otherwise pass every comparison by retrying every valid packet.
+    if expected.is_ok()
+        && let Some(hoa) = decoder.metadata_state().hoa
+    {
+        let completed = scanner.scan(packet.to_vec()).finish(
+            decoder.transport(),
+            &mut decoder.drc.clone(),
+            Some(&mut hoa.clone()),
+        );
+        assert!(completed.is_ok(), "valid HOA packet required a retry");
+    }
     let actual = decoder.advance_scanned(scanner.scan(packet.to_vec()));
     assert_eq!(actual, expected);
     assert_eq!(decoder.metadata_sha256(), reference.metadata_sha256());
@@ -342,6 +354,7 @@ fn advance_both(
             .zip(&reference.channels)
             .all(|(a, b)| a.overlap == b.overlap)
     );
+    actual
 }
 
 #[test]
@@ -358,7 +371,7 @@ fn scanned_packets_advance_exactly_like_advance() {
         // Scans hold no state: a clone's scanner serves the original.
         let mut scanner = decoder.clone().packet_scanner().unwrap();
         for packet in [&first, &next, &next, &first] {
-            advance_both(&mut reference, &mut decoder, &mut scanner, packet);
+            advance_both(&mut reference, &mut decoder, &mut scanner, packet).unwrap();
         }
         for key in ["last_element_error", "late_drc_error"] {
             advance_both(
@@ -366,12 +379,13 @@ fn scanned_packets_advance_exactly_like_advance() {
                 &mut decoder,
                 &mut scanner,
                 &bytes(&row[key]),
-            );
+            )
+            .unwrap_err();
         }
         for end in 0..first.len() {
-            advance_both(&mut reference, &mut decoder, &mut scanner, &first[..end]);
+            advance_both(&mut reference, &mut decoder, &mut scanner, &first[..end]).unwrap_err();
         }
-        advance_both(&mut reference, &mut decoder, &mut scanner, &next);
+        advance_both(&mut reference, &mut decoder, &mut scanner, &next).unwrap();
         assert_eq!(
             pcm(decoder.decode_vec(&next).unwrap()),
             pcm(reference.decode_vec(&next).unwrap())
@@ -522,69 +536,103 @@ fn hoa_scanned_packets_advance_exactly_like_advance() {
         ),
     ];
 
-    let mut tested = 0usize;
-    for &(_name, raw) in fixture_docs {
-        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let entries: Vec<&serde_json::Value> =
-            if let Some(arr) = doc.get("fixtures").and_then(|v| v.as_array()) {
-                arr.iter().collect()
-            } else {
-                vec![&doc]
-            };
-        for fixture in entries {
-            let Some(cookie_hex) = fixture.get("cookie") else {
-                continue;
-            };
-            let cookie = bytes(cookie_hex);
-            let Ok(mut reference) = Decoder::from_cookie(&cookie) else {
-                continue;
-            };
-            if reference.info().kind != StreamKind::Hoa {
+    for &(name, raw) in fixture_docs {
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        let entries = doc["fixtures"]
+            .as_array()
+            .map_or(core::slice::from_ref(&doc), Vec::as_slice);
+        let mut tested = 0;
+        for (index, fixture) in entries.iter().enumerate() {
+            let decoder = Decoder::from_cookie(&bytes(&fixture["cookie"])).unwrap();
+            if decoder.info().kind != StreamKind::Hoa {
+                assert_eq!(name, "hoa-shared");
                 continue;
             }
-            let mut decoder = Decoder::from_cookie(&cookie).unwrap();
-            let mut scanner = decoder.clone().packet_scanner().expect("HOA packet_scanner");
-            let mut seq = Vec::new();
-            for key in [
-                "first",
-                "second",
-                "good",
-                "preroll",
-                "refresh",
-                "update",
-                "third",
-                "bad",
-                "corrupt",
-                "late_error",
-                "late_drc_error",
-                "invalid",
-                "truncated",
-            ] {
-                if let Some(val) = fixture.get(key)
-                    && val.is_string()
-                {
-                    seq.push(bytes(val));
-                }
-            }
-            if let Some(arr) = fixture.get("packets").and_then(|v| v.as_array()) {
-                for v in arr {
-                    if v.is_string() {
-                        seq.push(bytes(v));
-                    }
-                }
-            }
-            for pkt in &seq {
-                advance_both(&mut reference, &mut decoder, &mut scanner, pkt);
-            }
-            if let Some(first) = seq.first() {
-                for cut in [0, 1, first.len() / 2, first.len().saturating_sub(1)] {
-                    advance_both(&mut reference, &mut decoder, &mut scanner, &first[..cut]);
-                }
-            }
+            check_hoa_scan(decoder, fixture, &format!("{name}[{index}]"));
             tested += 1;
         }
+        assert!(tested > 0, "no HOA packets tested in {name}");
     }
-    assert!(tested >= 30, "expected >= 30 HOA fixtures, got {tested}");
+}
+
+fn check_hoa_scan(mut decoder: Decoder, fixture: &Value, name: &str) {
+    let mut reference = decoder.clone();
+    let mut scanner = decoder.packet_scanner().unwrap();
+    let first = bytes(&fixture["first"]);
+    let case = fixture["name"].as_str().unwrap_or_default();
+    let joint_tools = case.starts_with("joint-tools-");
+    let result = advance_both(&mut reference, &mut decoder, &mut scanner, &first);
+    if !crate::BWE2_ENABLED && joint_tools {
+        assert!(result.unwrap_err().message.contains("bwe2-unavailable"));
+    } else {
+        result.unwrap_or_else(|error| panic!("{name} first: {error}"));
+    }
+
+    // All malformed variants start from the same history, including failures
+    // in the outer frame after a successful embedded preroll.
+    let before = (decoder.generation, decoder.metadata_sha256());
+    let failures = fixture.as_object().unwrap().iter().filter(|(key, _)| {
+        key.ends_with("_error")
+            || matches!(
+                key.as_str(),
+                "bad" | "late" | "bad_graph" | "bitmap_too_few" | "bitmap_too_many"
+            )
+    });
+    for (key, value) in failures.chain(fixture["errors"].as_object().into_iter().flatten()) {
+        let result = advance_both(&mut reference, &mut decoder, &mut scanner, &bytes(value));
+        assert!(result.is_err(), "{name} {key}");
+        assert_eq!(
+            (decoder.generation, decoder.metadata_sha256()),
+            before,
+            "{name} {key}"
+        );
+    }
+    for cut in [0, 1, first.len() / 2, first.len() - 1] {
+        let result = advance_both(&mut reference, &mut decoder, &mut scanner, &first[..cut]);
+        assert!(result.is_err(), "{name} truncated at {cut}");
+    }
+
+    // An alternate mapping branches from the first packet, independently
+    // of the normal successor.
+    if let Some(packet) = fixture.get("alternate") {
+        advance_both(
+            &mut reference.clone(),
+            &mut decoder.clone(),
+            &mut scanner,
+            &bytes(packet),
+        )
+        .unwrap();
+    }
+    if let Some(packet) = fixture.get("embedded_good") {
+        let info =
+            advance_both(&mut reference, &mut decoder, &mut scanner, &bytes(packet)).unwrap();
+        assert_eq!(info.frames, 2, "{name} embedded_good");
+    }
+    let next = fixture.get("next").unwrap_or(&fixture["good"]);
+    let result = advance_both(&mut reference, &mut decoder, &mut scanner, &bytes(next));
+    if !crate::BWE2_ENABLED && (joint_tools || case.starts_with("rate-tools-")) {
+        let error = result.unwrap_err();
+        assert!(
+            error.message.contains("bwe2-unavailable"),
+            "{name}: {error}"
+        );
+        if !joint_tools {
+            assert!(
+                error.message.contains("embedded preroll"),
+                "{name}: {error}"
+            );
+        }
+    } else {
+        result.unwrap_or_else(|error| panic!("{name} successor: {error}"));
+    }
+    if let Some(packets) = fixture.get("packets") {
+        // Control sequences include their own initial packet.
+        reference.reset();
+        decoder.reset();
+        for packet in packets.as_array().unwrap() {
+            advance_both(&mut reference, &mut decoder, &mut scanner, &bytes(packet)).unwrap();
+        }
+    }
 }
 
 #[test]

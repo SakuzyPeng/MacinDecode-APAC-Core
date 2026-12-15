@@ -1,14 +1,12 @@
-//! Float32 fast decoder and packet-level parallel worker for
-//! discrete-channel APAC streams (Mono, Stereo, 5.1, 7.1, 7.1.4, 9.1.6, 22.2).
+//! Float32 fast decoder and packet-level parallel worker for discrete-channel
+//! and single-ASC HOA APAC streams.
 //!
 //! Trades bit-exact reproduction of `apac-sq-math-v2` for Float32 transforms,
 //! Radix-4 IMDCT, register-buffered specialized Huffman decoding, and optional
 //! packet-level parallelism while preserving all configuration/syntax/BWE2
 //! boundaries and atomic error rollback semantics.
 use super::bits::FastBitReader;
-use super::hoa::{
-    self, FastHoaPlanner, FastHoaWorkspace, HoaRenderJob, PreparedHoaCarriers,
-};
+use super::hoa::{self, FastHoaPlanner, FastHoaWorkspace, HoaRenderJob, PreparedHoaCarriers};
 use super::{huffman, imdct};
 use crate::config::ParseError;
 use crate::error::{DecodeError, Result};
@@ -839,7 +837,9 @@ fn parse_core_elements(
 /// Fast-path tail validation for streams with no DRC, no scene updates, and no
 /// custom auxiliary payloads: optional trimming + byte alignment + EOF check.
 #[inline]
-pub(super) fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), ParseError> {
+pub(super) fn parse_simple_tail(
+    bits: &mut FastBitReader<'_>,
+) -> core::result::Result<(), ParseError> {
     if bits.read_bit()? {
         let start = bits.position();
         let leading = read_escaped(bits, &[11, 16, 20])?;
@@ -1042,13 +1042,13 @@ impl FastDecoder {
 
     /// Create a shadow Stage-2 planner for two-stage parallel HOA decoding,
     /// cloned from the current committed HOA and DRC state. Returns `None` for
-    /// discrete-channel decoders.
+    /// discrete-channel decoders. Obtain a fresh planner after a sequential
+    /// packet commits, after an error, or when seeking or resetting the decoder.
     pub fn hoa_planner(&self) -> Option<FastHoaPlanner> {
         let hoa = self.scanner.hoa_state()?.clone();
         Some(FastHoaPlanner {
             context: self.scanner.transport().clone(),
-            hoa: Arc::new(hoa),
-            drc: Arc::new(self.drc_state().clone()),
+            state: Some((Arc::new(hoa), Arc::new(self.drc_state().clone()))),
             stream: Arc::clone(&self.stream),
         })
     }
@@ -1417,7 +1417,8 @@ impl FastDecoder {
                     overlap.copy_from_slice(second);
                 }
                 imdct::interleave_planar(&ws.planar, out);
-                self.scanner.set_fast_hoa_state(Arc::unwrap_or_clone(next_hoa));
+                self.scanner
+                    .set_fast_hoa_state(Arc::unwrap_or_clone(next_hoa));
                 if let Some(drc) = next_drc {
                     self.scanner.set_fast_drc(Arc::unwrap_or_clone(drc));
                 }
@@ -1594,12 +1595,9 @@ impl FastPacketWorker {
         } else {
             &mut ws.recovery[..plan.output_channels]
         };
-        if let Err(err) = hoa::synthesize_hoa_windowed(
-            spectra,
-            plan.common_window,
-            plan.any_tns,
-            &mut windowed,
-        ) {
+        if let Err(err) =
+            hoa::synthesize_hoa_windowed(spectra, plan.common_window, plan.any_tns, &mut windowed)
+        {
             return (
                 PreparedPacket {
                     stream: Arc::clone(&self.stream),
@@ -1837,7 +1835,8 @@ mod tests {
     #[test]
     fn fast_decoder_rejects_composite_and_enforces_bwe2_unavailable() {
         let shared_doc: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../data/hoa-shared-state-v1.json")).unwrap();
+            serde_json::from_str(include_str!("../../../../data/hoa-shared-state-v1.json"))
+                .unwrap();
         let composite_cookie = shared_doc["fixtures"]
             .as_array()
             .unwrap()
@@ -1883,6 +1882,61 @@ mod tests {
             );
             let _ = fast.decode(&[], &mut out).unwrap_err();
         }
+    }
+
+    #[test]
+    fn hoa_planner_keeps_following_packets_sequential_until_preroll_is_committed() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../data/hoa-additive-state-v1.json"))
+                .unwrap();
+        let fixture = &doc["fixtures"][0];
+        let bytes = |key: &str| hex(fixture[key].as_str().unwrap());
+        let mut decoder = FastDecoder::from_cookie(&bytes("cookie")).unwrap();
+        let mut reference = decoder.clone();
+        let mut worker = decoder.worker();
+        let mut planner = decoder.hoa_planner().unwrap();
+        let mut pcm = vec![0.; 1024 * decoder.info().channel_count as usize];
+        let mut expected = pcm.clone();
+        let mut queue = Vec::new();
+
+        // Queue the history-dependent packet before the embedded frame commits.
+        for key in ["first", "embedded_good", "next"] {
+            let carriers = worker.prepare_hoa_carriers(bytes(key), Vec::new());
+            let planned = planner.plan(carriers).unwrap();
+            assert_eq!(planner.needs_resync(), key != "first");
+            let prepared = match planned {
+                crate::HoaPlanOutcome::Render(job) => worker.render_hoa(job, Vec::new()).0,
+                crate::HoaPlanOutcome::Sequential(packet) => packet,
+            };
+            queue.push((key, prepared));
+        }
+        for (key, prepared) in queue {
+            let info = reference.decode(&bytes(key), &mut expected).unwrap();
+            assert_eq!(decoder.finish_prepared(prepared, &mut pcm).unwrap().0, info);
+            assert!(
+                pcm.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(
+                decoder.scanner().metadata_sha256(),
+                reference.scanner().metadata_sha256()
+            );
+        }
+
+        let mut resumed = decoder.hoa_planner().unwrap();
+        let carriers = worker.prepare_hoa_carriers(bytes("next"), Vec::new());
+        let crate::HoaPlanOutcome::Render(job) = resumed.plan(carriers).unwrap() else {
+            panic!("fresh planner should resume parallel rendering");
+        };
+        let prepared = worker.render_hoa(job, Vec::new()).0;
+        decoder.finish_prepared(prepared, &mut pcm).unwrap();
+        reference.decode(&bytes("next"), &mut expected).unwrap();
+        assert_eq!(pcm, expected);
+        assert_eq!(
+            decoder.scanner().metadata_sha256(),
+            reference.scanner().metadata_sha256()
+        );
     }
 
     #[test]
@@ -1989,11 +2043,12 @@ mod tests {
         let mut tested = 0usize;
         for &(doc_name, raw) in fixture_docs {
             let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
-            let entries: Vec<&serde_json::Value> = if let Some(arr) = doc.get("fixtures").and_then(|v| v.as_array()) {
-                arr.iter().collect()
-            } else {
-                vec![&doc]
-            };
+            let entries: Vec<&serde_json::Value> =
+                if let Some(arr) = doc.get("fixtures").and_then(|v| v.as_array()) {
+                    arr.iter().collect()
+                } else {
+                    vec![&doc]
+                };
             for (idx, fixture) in entries.iter().enumerate() {
                 let Some(cookie_hex) = fixture.get("cookie").and_then(|v| v.as_str()) else {
                     continue;
@@ -2022,7 +2077,17 @@ mod tests {
                 let mut windowed_buf = Vec::new();
 
                 let mut seq: Vec<Vec<u8>> = Vec::new();
-                for key in ["first", "second", "good", "preroll", "refresh", "update", "third"] {
+                for key in [
+                    "first",
+                    "second",
+                    "good",
+                    "preroll",
+                    "embedded_good",
+                    "next",
+                    "refresh",
+                    "update",
+                    "third",
+                ] {
                     if let Some(p) = fixture.get(key).and_then(|v| v.as_str()) {
                         seq.push(hex(p));
                     }
@@ -2077,12 +2142,10 @@ mod tests {
                                 prep
                             }
                         };
-                        let (info_par, rec_win) = par.finish_prepared(prepared, &mut out_par).unwrap();
+                        let (info_par, rec_win) =
+                            par.finish_prepared(prepared, &mut out_par).unwrap();
                         windowed_buf = rec_win;
-                        if matches!(
-                            par.hoa_planner().map(|_| ()),
-                            Some(())
-                        ) {
+                        if planner.needs_resync() {
                             // Keep planner synced after Sequential (preroll) packets.
                             planner = par.hoa_planner().unwrap();
                         }
@@ -2126,6 +2189,9 @@ mod tests {
                 tested += 1;
             }
         }
-        assert!(tested >= 30, "expected >= 30 HOA state fixtures, got {tested}");
+        assert!(
+            tested >= 30,
+            "expected >= 30 HOA state fixtures, got {tested}"
+        );
     }
 }

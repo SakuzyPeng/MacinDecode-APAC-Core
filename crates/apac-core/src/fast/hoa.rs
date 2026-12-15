@@ -104,8 +104,8 @@ pub struct HoaRenderJob {
 pub enum HoaPlanOutcome {
     /// Ready to dispatch to a Stage 3 worker for parallel spatial recovery + IMDCT.
     Render(HoaRenderJob),
-    /// Must run sequentially on the main thread (embedded preroll or error);
-    /// pass directly to [`super::FastDecoder::finish_prepared`].
+    /// Pass to [`super::FastDecoder::finish_prepared`] in order, then obtain
+    /// a fresh [`super::FastDecoder::hoa_planner`] to resume parallel rendering.
     Sequential(super::PreparedPacket),
 }
 
@@ -147,18 +147,33 @@ pub(super) struct HoaRenderPlan {
 #[derive(Clone)]
 pub struct FastHoaPlanner {
     pub(super) context: ChannelFrameContext,
-    pub(super) hoa: Arc<HoaState>,
-    pub(super) drc: Arc<DrcState>,
+    // Only the decoder can supply the history after a sequential packet.
+    pub(super) state: Option<(Arc<HoaState>, Arc<DrcState>)>,
     pub(super) stream: Arc<()>,
 }
 
 impl FastHoaPlanner {
+    /// Whether this planner has encountered a sequential packet and can no
+    /// longer predict the metadata for subsequent render jobs.
+    pub fn needs_resync(&self) -> bool {
+        self.state.is_none()
+    }
+
+    fn sequential(&mut self, packet: Vec<u8>) -> HoaPlanOutcome {
+        self.state = None;
+        HoaPlanOutcome::Sequential(super::PreparedPacket::sequential(
+            Arc::clone(&self.stream),
+            packet,
+        ))
+    }
+
     /// Plan one Stage-1 carrier packet in packet order.
     ///
     /// On syntax error or embedded preroll, returns [`HoaPlanOutcome::Sequential`]
-    /// with the original packet bytes without mutating planner state so the
-    /// caller can report the exact error (or decode preroll) when that packet
-    /// reaches the head of the output queue.
+    /// with the original bytes. Subsequent calls also return sequential
+    /// packets, so they use the decoder's actual history at commit time.
+    /// To resume parallel rendering, commit the queued packets in order and
+    /// obtain a new planner from [`super::FastDecoder::hoa_planner`].
     pub fn plan(&mut self, prepared: PreparedHoaCarriers) -> Result<HoaPlanOutcome> {
         if !Arc::ptr_eq(&prepared.stream, &self.stream) {
             return Err(DecodeError::new(
@@ -167,9 +182,7 @@ impl FastHoaPlanner {
             ));
         }
         match prepared.body {
-            HoaCarriersBody::Sequential(packet) => Ok(HoaPlanOutcome::Sequential(
-                super::PreparedPacket::sequential(Arc::clone(&self.stream), packet),
-            )),
+            HoaCarriersBody::Sequential(packet) => Ok(self.sequential(packet)),
             HoaCarriersBody::Ready {
                 packet,
                 packet_sha256,
@@ -181,6 +194,9 @@ impl FastHoaPlanner {
                 any_tns,
                 spatial_start_bit,
             } => {
+                let Some((hoa, drc)) = &mut self.state else {
+                    return Ok(self.sequential(packet));
+                };
                 let cookie_hoa = self.context.hoa.as_ref().expect("HOA configuration");
                 match parse_hoa_spatial_and_tail(
                     &packet,
@@ -189,17 +205,17 @@ impl FastHoaPlanner {
                     common_window,
                     &self.context,
                     cookie_hoa,
-                    &self.hoa,
-                    &self.drc,
+                    hoa,
+                    drc,
                     packet_sha256.as_deref(),
                     absent_elements,
                     cpe_absent,
                     any_tns,
                 ) {
                     Ok(plan) => {
-                        self.hoa = Arc::clone(&plan.next_hoa);
-                        if let Some(drc) = &plan.next_drc {
-                            self.drc = Arc::clone(drc);
+                        *hoa = Arc::clone(&plan.next_hoa);
+                        if let Some(next) = &plan.next_drc {
+                            *drc = Arc::clone(next);
                         }
                         Ok(HoaPlanOutcome::Render(HoaRenderJob {
                             stream: Arc::clone(&self.stream),
@@ -207,9 +223,7 @@ impl FastHoaPlanner {
                             plan: Box::new(plan),
                         }))
                     }
-                    Err(_) => Ok(HoaPlanOutcome::Sequential(
-                        super::PreparedPacket::sequential(Arc::clone(&self.stream), packet),
-                    )),
+                    Err(_) => Ok(self.sequential(packet)),
                 }
             }
         }
@@ -259,7 +273,7 @@ fn skip_hoa_extension(bits: &mut FastBitReader<'_>) -> core::result::Result<(), 
     if bits.position() < end {
         let _parameter = read_escaped(bits, &[8, 8, 16])?;
         let rem = end - bits.position();
-        if rem % 8 != 0 {
+        if !rem.is_multiple_of(8) {
             return Err(ParseError::new(
                 bits.position(),
                 "truncated",
@@ -478,7 +492,10 @@ fn direction(azimuth: u16, elevation: u8, coefficients: usize) -> Vec<f64> {
     if coefficients == 9 {
         out.into_iter().take(9).map(|v| v / 3.0).collect()
     } else {
-        out.into_iter().take(coefficients).map(|v| v * scale).collect()
+        out.into_iter()
+            .take(coefficients)
+            .map(|v| v * scale)
+            .collect()
     }
 }
 
@@ -638,7 +655,8 @@ pub(super) fn parse_hoa_spatial_and_tail(
     bits.skip(spatial_start_bit)?;
 
     let mut next_hoa = hoa_state.clone();
-    let effective = parse_effective_configuration(&mut bits, &mut next_hoa, cookie_hoa, frame_type)?;
+    let effective =
+        parse_effective_configuration(&mut bits, &mut next_hoa, cookie_hoa, frame_type)?;
     let shape = &effective;
 
     // 1. Static ambient transform selector
@@ -724,7 +742,7 @@ pub(super) fn parse_hoa_spatial_and_tail(
             let coeffs = dimensions[sc];
             let constants = salient_constants(coeffs, precision);
 
-            for band in 0..band_count {
+            for (band, history) in history_all[sc][..band_count].iter_mut().enumerate() {
                 let start = bits.position();
                 let mode = match global_mode {
                     Some(m) => m,
@@ -769,7 +787,7 @@ pub(super) fn parse_hoa_spatial_and_tail(
                                 *dst = f64::from(q) / denom - 1.0;
                             }
                         }
-                        1 | 2 | 3 | 4 => {
+                        1..=4 => {
                             let mode_idx = usize::from(mode);
                             let m = &constants.format.modes[mode_idx];
                             let cluster = if mode == 4 {
@@ -777,7 +795,6 @@ pub(super) fn parse_hoa_spatial_and_tail(
                             } else {
                                 None
                             };
-                            let prev_band = &history_all[sc][band];
                             for (book, group) in m.groups.iter().enumerate() {
                                 if cluster.is_some_and(|c| c != book) {
                                     continue;
@@ -792,7 +809,7 @@ pub(super) fn parse_hoa_spatial_and_tail(
                                     v[i] = if mode == 3 {
                                         let pos_sign = bits.read_bit()?;
                                         let delta = if pos_sign { mag } else { -mag };
-                                        prev_band[i] + delta
+                                        history[i] + delta
                                     } else {
                                         mag - 1.0
                                     };
@@ -832,9 +849,8 @@ pub(super) fn parse_hoa_spatial_and_tail(
                     salient_weights.push(*x as f32);
                 }
                 salient_band_ranges.push((w_start, salient_weights.len()));
-                let hist = &mut history_all[sc][band];
-                hist.fill(0.0);
-                hist[..coeffs].copy_from_slice(v);
+                history.fill(0.0);
+                history[..coeffs].copy_from_slice(v);
             }
         }
         let sha_owned;
@@ -979,8 +995,12 @@ pub(super) fn parse_hoa_spatial_and_tail(
     let mut drc_missing_history_frames = 0u64;
     let next_drc = if context.has_complex_tail() {
         let mut drc = drc_state.clone();
-        let (drc_payload, drc_missing) =
-            crate::frame::channels::parse_discrete_tail_fast(context, packet, core_end_bit, &mut drc)?;
+        let (drc_payload, drc_missing) = crate::frame::channels::parse_discrete_tail_fast(
+            context,
+            packet,
+            core_end_bit,
+            &mut drc,
+        )?;
         drc_payload_frames = u64::from(drc_payload);
         drc_missing_history_frames = u64::from(drc_missing);
         Some(drc)
@@ -1042,7 +1062,11 @@ pub(super) fn parse_hoa_spatial_and_tail(
 }
 
 #[inline]
-fn logical_carrier<'a>(carriers: &'a [[f32; 1024]], map: Option<&[u8]>, slot: usize) -> &'a [f32; 1024] {
+fn logical_carrier<'a>(
+    carriers: &'a [[f32; 1024]],
+    map: Option<&[u8]>,
+    slot: usize,
+) -> &'a [f32; 1024] {
     let physical = map
         .and_then(|m| m.get(slot).copied())
         .map_or(slot, usize::from);
@@ -1112,14 +1136,7 @@ pub(super) fn reconstruct_hoa_spectra(
             for (row, &acn) in plan.ambient_indices.iter().enumerate() {
                 let dst = &mut recovery[usize::from(acn)];
                 if row < 4 && plan.ambient_transform_index != 3 {
-                    apply_ambient_4x4(
-                        carriers,
-                        map,
-                        plan.ambient_transform_index,
-                        row,
-                        dst,
-                        false,
-                    );
+                    apply_ambient_4x4(carriers, map, plan.ambient_transform_index, row, dst, false);
                 } else {
                     dst.copy_from_slice(logical_carrier(carriers, map, row));
                 }
@@ -1155,7 +1172,11 @@ pub(super) fn reconstruct_hoa_spectra(
 
             if !short {
                 let ends = if plan.flag_f {
-                    hoa_salient_subbands::boundaries(band_count, plan.salient_partition_method, false)
+                    hoa_salient_subbands::boundaries(
+                        band_count,
+                        plan.salient_partition_method,
+                        false,
+                    )
                 } else {
                     hoa_controls::boundaries(band_count, usize::from(plan.salient_partition_method))
                 };
@@ -1177,8 +1198,11 @@ pub(super) fn reconstruct_hoa_spectra(
                 }
             } else if plan.flag_f {
                 // Rounded short windows: 8 contiguous windows of 128 lines each.
-                let ends =
-                    hoa_salient_subbands::boundaries(band_count, plan.salient_partition_method, true);
+                let ends = hoa_salient_subbands::boundaries(
+                    band_count,
+                    plan.salient_partition_method,
+                    true,
+                );
                 for w_idx in 0..8 {
                     let w_base = w_idx * 128;
                     let mut start = 0usize;
@@ -1392,7 +1416,10 @@ pub(super) fn reconstruct_hoa_spectra(
 
 #[inline]
 fn needs_f64_synthesis(spectrum: &[f32; 1024], any_tns: bool) -> bool {
-    any_tns && spectrum.iter().any(|v| v.abs() > TNS_F64_SYNTHESIS_THRESHOLD)
+    any_tns
+        && spectrum
+            .iter()
+            .any(|v| v.abs() > TNS_F64_SYNTHESIS_THRESHOLD)
 }
 
 #[inline]
@@ -1420,7 +1447,12 @@ pub(super) fn synthesize_hoa_overlap_add(
             }
             overlaps[ch].copy_from_slice(&output[ch]);
         } else {
-            imdct::synthesize_overlap_add(&output[ch], common_window, &mut overlaps[ch], &mut planar[ch]);
+            imdct::synthesize_overlap_add(
+                &output[ch],
+                common_window,
+                &mut overlaps[ch],
+                &mut planar[ch],
+            );
         }
     }
     Ok(())

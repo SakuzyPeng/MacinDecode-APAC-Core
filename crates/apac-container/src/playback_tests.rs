@@ -527,9 +527,14 @@ fn a_source_error_keeps_the_position_and_a_retry_continues() {
 }
 
 #[test]
-fn requests_outside_the_stream_are_rejected_and_playback_is_send() {
-    fn send<T: Send>() {}
-    send::<Playback<std::fs::File>>();
+fn file_playback_is_send_and_sync_for_both_backends() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Playback<std::fs::File>>();
+    send_sync::<Playback<std::fs::File, ReaderDecoder>>();
+}
+
+#[test]
+fn requests_outside_the_stream_are_rejected() {
     let input = &inputs(6)[0];
     for options in [
         PlaybackOptions {
@@ -1416,10 +1421,49 @@ fn a_parallel_indexer_stops_at_failing_packets_and_resumes() {
 }
 
 #[test]
-fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
-    fn send<T: Send>() {}
-    send::<Playback<std::fs::File, ReaderDecoder>>();
+fn fast_playback_limits_workers_before_allocation_and_after_seeks() {
+    let stream = &streams()[0];
+    let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    for (count, batches) in [(2, 1), (4, 1), (5, 2), (24, 6)] {
+        let packets = lengthened(stream, count).unwrap();
+        let file = caf(&stream.cookie, &packets).unwrap();
+        let open = |threads| {
+            Playback::open_with_precision(
+                Media::open(Shared::new(&file)).unwrap(),
+                PlaybackOptions::default(),
+                Precision::Fast,
+                threads,
+            )
+            .unwrap()
+        };
+        let expected = take(&mut open(1), u64::MAX);
+        let mut playback = open(usize::MAX);
+        assert!(playback.fast_active());
+        assert_eq!(playback.fast_threads(), cpus.min(batches));
 
+        // The last 1024 frames and their warmup fit in one batch. Check
+        // before EOF, which would unconditionally drop the pipeline.
+        let channels = playback.decoder().info().channel_count as usize;
+        let mut pcm = vec![0.; 1024 * channels];
+        let tail = playback.frames() - 1024;
+        playback.seek(tail).unwrap();
+        let n = playback.read(&mut pcm).unwrap();
+        assert!((1..1024).contains(&n));
+        let start = tail as usize * channels;
+        assert_eq!(
+            bits(&pcm[..n * channels]),
+            expected[start..start + n * channels]
+        );
+        assert!(playback.pipeline.is_none());
+        assert_eq!(playback.fast_threads(), cpus.min(batches));
+        playback.seek(0).unwrap();
+        assert_eq!(take(&mut playback, u64::MAX), expected);
+    }
+}
+
+#[test]
+fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
+    let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     for input in inputs(24) {
         let discrete = matches!(input.kind, StreamKind::Stereo | StreamKind::Channels);
         // Reference fast PCM from Reader::open_with_precision (single-threaded).
@@ -1475,15 +1519,13 @@ fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
                 assert!(playback.fast_decoder().is_none(), "{}", input.name);
             } else {
                 assert!(playback.fast_decoder().is_some(), "{}", input.name);
-                if threads > 0 {
-                    assert_eq!(playback.fast_threads(), threads, "{}", input.name);
-                } else {
-                    assert!(
-                        (1..=8).contains(&playback.fast_threads()),
-                        "{}",
-                        input.name
-                    );
-                }
+                let limit = if threads == 0 { 8 } else { threads };
+                assert_eq!(
+                    playback.fast_threads(),
+                    cpus.min(limit).min(6),
+                    "{}",
+                    input.name
+                );
             }
 
             let got = take(&mut playback, u64::MAX);

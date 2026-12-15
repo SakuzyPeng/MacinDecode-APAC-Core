@@ -5,7 +5,7 @@
 //! index can be saved and loaded again for the same input.
 use crate::{
     Error, Media, PacketCursor, Precision, ReadError, ReaderBackend, ReaderDecoder, Source,
-    fast_pipeline::{MediaEvent, MediaPipeline},
+    fast_pipeline::{MediaPipeline, MediaPipelineError},
     media::PacketRange,
     reader_decoder::BackendMut,
     saved::{self, SavedIndex},
@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     num::NonZeroUsize,
     sync::{
+        Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -421,8 +422,8 @@ impl<'scope> ScanAhead<'scope> {
 /// bounded-cost seeking, for players.
 ///
 /// The output covers the valid audio (priming and remainder removed) and is
-/// bit-identical to `decode-sq` and to [`Reader`](crate::Reader) for the same
-/// frames, from the start or after any seek.
+/// bit-identical to `decode-sq` and to [`Reader`](crate::Reader) at the same
+/// precision for the same frames, from the start or after any seek.
 ///
 /// APAC state depends on every earlier packet, so seeking restores a
 /// [`Checkpoint`] taken at most one checkpoint interval before the target,
@@ -451,7 +452,10 @@ pub struct Playback<R, D = Decoder> {
     decoder: D,
     precision: Precision,
     fast_threads: usize,
-    pipeline: Option<MediaPipeline>,
+    // The result receivers are !Sync. Keep them behind a Mutex so shared
+    // playback references stay Sync. Only &mut self accesses the pipeline,
+    // via get_mut(), so playback never needs to lock it.
+    pipeline: Option<Mutex<MediaPipeline>>,
     /// The next packet for `decoder`.
     cursor: PacketCursor,
     /// Whether the decoder's overlap equals a sequential decode's at
@@ -490,11 +494,13 @@ impl<R: Source> Playback<R> {
     /// calling thread with no background threads; non-discrete streams
     /// automatically fall back to [`Precision::Frozen`]).
     ///
-    /// When `threads > 1` (or `0` on multi-core systems) and the fast backend
-    /// is active, [`Playback::read`] prefetches upcoming valid-audio packets on
-    /// background threads in bounded memory (up to 16 MiB of raw packets in
-    /// flight) while committing overlap-add, checkpoints and errors in exact
-    /// packet order. As with [`Playback::extend_index_parallel`], packets after
+    /// Available parallelism and the remaining packet batches limit the
+    /// worker count. With fewer than two usable workers, decoding stays on
+    /// the calling thread. Otherwise [`Playback::read`] reads ahead on the
+    /// calling thread and prepares packets on background threads. Up to
+    /// 16 MiB of raw packets may be in flight, including ready results.
+    /// Overlap-add, checkpoints and errors are committed in exact packet
+    /// order. As with [`Playback::extend_index_parallel`], packets after
     /// a failing one may have been read ahead, while position and decoder state
     /// stop cleanly at the failing packet.
     pub fn open_with_precision(
@@ -548,20 +554,16 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
                 ),
             ));
         }
-        let resolved_threads = if decoder.fast().is_some() {
-            if threads == 0 {
-                thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(8)
-            } else {
-                threads
-            }
+        let priming = track.table.priming_frames as u64;
+        let end = priming + track.table.valid_frames as u64;
+        let resolved_threads = if decoder.fast().is_some() && threads != 1 {
+            let requested = if threads == 0 { 8 } else { threads };
+            let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+            let first = (priming / 1024).saturating_sub(1);
+            MediaPipeline::workers_for(requested.min(cpus), end.div_ceil(1024) - first)
         } else {
             1
         };
-        let priming = track.table.priming_frames as u64;
-        let end = priming + track.table.valid_frames as u64;
         let samples = vec![0f32; 1024 * info.channel_count as usize];
         let cursor = media.start();
         let index = SeekIndex {
@@ -598,7 +600,8 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
     pub fn fast_active(&self) -> bool {
         self.decoder.fast().is_some()
     }
-    /// Worker thread count used when [`Playback::fast_active`] is true (`1` = calling thread).
+    /// Worker limit for fast playback (`1` = calling thread). A seek near
+    /// the end can leave fewer batches than this limit.
     pub fn fast_threads(&self) -> usize {
         self.fast_threads
     }
@@ -707,25 +710,26 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
                 continue;
             }
             debug_assert!(self.synthesized || index + 1 == target);
-            let end_packet = self.end.div_ceil(1024);
-            if self.fast_threads > 1
-                && self.pipeline.is_none()
-                && end_packet.saturating_sub(index) >= 2
-            {
-                let worker = self
-                    .decoder
-                    .fast()
-                    .expect("fast workers require fast precision")
-                    .worker();
-                self.pipeline =
-                    MediaPipeline::start(worker, self.fast_threads, self.cursor, end_packet);
-                if self.pipeline.is_none() {
-                    self.fast_threads = 1;
+            if self.fast_threads > 1 && self.pipeline.is_none() {
+                let end_packet = self.end.div_ceil(1024);
+                let workers = MediaPipeline::workers_for(self.fast_threads, end_packet - index);
+                if workers > 1 {
+                    let worker = self
+                        .decoder
+                        .fast()
+                        .expect("fast workers require fast precision")
+                        .worker();
+                    self.pipeline = MediaPipeline::start(worker, workers, self.cursor, end_packet)
+                        .map(Mutex::new);
+                    if self.pipeline.is_none() {
+                        self.fast_threads = 1;
+                    }
                 }
             }
             if let Some(pipeline) = &mut self.pipeline {
+                let pipeline = pipeline.get_mut().expect("the pipeline is never locked");
                 match pipeline.next(&mut self.media) {
-                    MediaEvent::Packet(item) => {
+                    Ok(item) => {
                         debug_assert_eq!(item.index, index);
                         let BackendMut::Fast(fast) = self.decoder.backend_mut() else {
                             unreachable!("media pipeline requires fast decoder");
@@ -743,20 +747,17 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
                             }
                         }
                     }
-                    MediaEvent::RangeEnd | MediaEvent::Eof => {
+                    Err(error) => {
                         self.pipeline = None;
-                        return Err(invalid(
-                            "SQ access",
-                            "packet table ended before the valid audio",
-                        ));
-                    }
-                    MediaEvent::SourceError(err) => {
-                        self.pipeline = None;
-                        return Err(ReadError::Source(err));
-                    }
-                    MediaEvent::WorkerFailed => {
-                        self.pipeline = None;
-                        return Err(invalid("SQ decoder", "fast worker disconnected"));
+                        return Err(match error {
+                            MediaPipelineError::End => {
+                                invalid("SQ access", "packet table ended before the valid audio")
+                            }
+                            MediaPipelineError::Source(err) => ReadError::Source(err),
+                            MediaPipelineError::WorkerFailed => {
+                                invalid("SQ decoder", "fast worker disconnected")
+                            }
+                        });
                     }
                 }
             } else {

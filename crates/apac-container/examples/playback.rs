@@ -14,7 +14,7 @@
 //! `--start` and `--frames` select valid-audio frames (priming excluded);
 //! `--fast` enables fast discrete-channel Float32 decoding (`Precision::Fast`;
 //! HOA and composite streams fall back to frozen precision) and `--threads N`
-//! selects worker threads for fast streaming (`1` = calling thread, the
+//! limits worker threads for fast streaming (`1` = calling thread, the
 //! default; `0` = auto up to 8).
 //! `--index` builds the whole seek index before seeking; `--background`
 //! builds it on a second thread with an `Indexer` while decoding, merging
@@ -156,7 +156,7 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     let info = playback.decoder().info();
     let channels = info.channel_count as usize;
     let mode = if playback.fast_active() {
-        format!("fast ({} threads)", playback.fast_threads())
+        format!("fast (thread limit {})", playback.fast_threads())
     } else {
         "frozen".into()
     };
@@ -238,12 +238,12 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
         });
         background = Some((worker, received));
     }
-    let merge =
-        |playback: &mut Playback<File, ReaderDecoder>, received: &mpsc::Receiver<IndexBatch>| {
-            received
-                .try_iter()
-                .try_for_each(|batch| playback.merge_index(batch).map(|_| ()))
-        };
+    let merge = |playback: &mut Playback<File, ReaderDecoder>,
+                 received: &mpsc::Receiver<IndexBatch>| {
+        received
+            .try_iter()
+            .try_for_each(|batch| playback.merge_index(batch).map(|_| ()))
+    };
     let file = File::create_new(&options.output).map_err(source)?;
     let mut output = BufWriter::new(file);
     let mut pcm = vec![0f32; 1024 * channels];

@@ -14,7 +14,7 @@
 //! `Playback::extend_index_parallel` on `--index-threads` threads (default 1,
 //! which is `Playback::extend_index`). `--fast` selects `Precision::Fast`
 //! (discrete-channel Float32 decoding; HOA and composite streams fall back to
-//! frozen precision), and `--threads N` sets fast decoding worker threads
+//! frozen precision), and `--threads N` limits fast decoding worker threads
 //! (`1` = calling thread, the default; `0` = auto up to 8). The speed is the
 //! audio duration over the decoding or indexing time; the median decoding pass
 //! is reported. Read times cover one `Playback::read` call (at most one packet,

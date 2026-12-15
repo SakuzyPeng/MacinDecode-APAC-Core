@@ -1,4 +1,4 @@
-//! Bounded, packet-ordered multi-threaded fast decoding pipeline for [`crate::Reader`].
+//! Bounded, packet-ordered fast decoding for [`crate::Reader`] and [`crate::Playback`].
 //!
 //! Reads batches of packets from a [`PacketSource`] on the calling thread,
 //! fans them out round-robin to worker threads running [`FastPacketWorker`],
@@ -15,7 +15,7 @@ use std::{
 
 const BATCH_PACKETS: usize = 8;
 const MEDIA_BATCH_PACKETS: usize = 4;
-const MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IN_FLIGHT_BYTES: usize = apac_core::MAX_PACKET_BUFFER;
 
 pub(crate) struct PreparedItem {
     pub(crate) index: u64,
@@ -251,28 +251,18 @@ pub(crate) struct MediaPreparedItem {
     pub(crate) next_cursor: PacketCursor,
     pub(crate) prepared: PreparedPacket,
     pub(crate) worker_id: usize,
+    payload_bytes: usize,
 }
 
-pub(crate) enum MediaEvent {
-    Packet(MediaPreparedItem),
-    RangeEnd,
-    Eof,
-    SourceError(Error),
+#[derive(Debug)]
+pub(crate) enum MediaPipelineError {
+    End,
+    Source(Error),
     WorkerFailed,
-}
-
-enum MediaSourceEnd {
-    RangeEnd,
-    Eof,
-    Error(Error),
 }
 
 struct MediaJobBatch {
     items: Vec<(u64, PacketCursor, Vec<u8>)>,
-}
-
-struct MediaResultBatch {
-    items: Vec<(u64, PacketCursor, usize, PreparedPacket)>,
 }
 
 /// Bounded, packet-ordered multi-threaded fast decoding pipeline for
@@ -280,20 +270,31 @@ struct MediaResultBatch {
 pub(crate) struct MediaPipeline {
     workers: usize,
     job_txs: Vec<mpsc::SyncSender<MediaJobBatch>>,
-    res_rxs: Vec<mpsc::Receiver<MediaResultBatch>>,
+    res_rxs: Vec<mpsc::Receiver<Vec<MediaPreparedItem>>>,
     rec_txs: Vec<mpsc::Sender<Vec<f32>>>,
     handles: Vec<JoinHandle<()>>,
     submitted_batches: usize,
     collected_batches: usize,
-    in_flight_bytes: usize,
-    ready: VecDeque<MediaPreparedItem>,
+    // A prepared packet can still own its payload for preroll, tail parsing
+    // or error reporting. Keep it charged until it leaves the ready batch.
+    free_bytes: usize,
+    ready: std::vec::IntoIter<MediaPreparedItem>,
     read_cursor: PacketCursor,
     pending: Option<(PacketRange, PacketCursor)>,
     end_packet: u64,
-    source_end: Option<MediaSourceEnd>,
+    source_end: Option<MediaPipelineError>,
 }
 
 impl MediaPipeline {
+    /// At most one worker per remaining batch. A single batch can be
+    /// decoded directly on the calling thread.
+    pub(crate) fn workers_for(limit: usize, packets: u64) -> usize {
+        let batches = packets.div_ceil(MEDIA_BATCH_PACKETS as u64);
+        limit
+            .min(usize::try_from(batches).unwrap_or(usize::MAX))
+            .max(1)
+    }
+
     /// Start `workers` background threads prefetching packets from
     /// `start_cursor` up to `end_packet` (exclusive). Returns `None` if thread
     /// spawning fails (caller falls back to 1 thread).
@@ -303,7 +304,7 @@ impl MediaPipeline {
         start_cursor: PacketCursor,
         end_packet: u64,
     ) -> Option<Self> {
-        let workers = workers.max(1);
+        debug_assert!(workers >= 2);
         let mut job_txs = Vec::with_capacity(workers);
         let mut res_rxs = Vec::with_capacity(workers);
         let mut rec_txs = Vec::with_capacity(workers);
@@ -311,7 +312,7 @@ impl MediaPipeline {
 
         for idx in 0..workers {
             let (jtx, jrx) = mpsc::sync_channel::<MediaJobBatch>(2);
-            let (rtx, rrx) = mpsc::sync_channel::<MediaResultBatch>(2);
+            let (rtx, rrx) = mpsc::sync_channel(2);
             let (btx, brx) = mpsc::channel::<Vec<f32>>();
             let mut worker = worker_template.clone();
             let handle = thread::Builder::new()
@@ -320,12 +321,18 @@ impl MediaPipeline {
                     while let Ok(batch) = jrx.recv() {
                         let mut out = Vec::with_capacity(batch.items.len());
                         for (index, next_cursor, bytes) in batch.items {
-                            let len = bytes.len();
+                            let payload_bytes = bytes.len();
                             let buf = brx.try_recv().unwrap_or_default();
                             let prepared = worker.prepare_with_buffer(bytes, buf);
-                            out.push((index, next_cursor, len, prepared));
+                            out.push(MediaPreparedItem {
+                                index,
+                                next_cursor,
+                                prepared,
+                                worker_id: idx,
+                                payload_bytes,
+                            });
                         }
-                        if rtx.send(MediaResultBatch { items: out }).is_err() {
+                        if rtx.send(out).is_err() {
                             break;
                         }
                     }
@@ -355,8 +362,8 @@ impl MediaPipeline {
             handles,
             submitted_batches: 0,
             collected_batches: 0,
-            in_flight_bytes: 0,
-            ready: VecDeque::new(),
+            free_bytes: MAX_IN_FLIGHT_BYTES,
+            ready: Vec::new().into_iter(),
             read_cursor: start_cursor,
             pending: None,
             end_packet,
@@ -375,102 +382,81 @@ impl MediaPipeline {
 
     /// Fetch the next prepared packet in exact table order, topping up worker
     /// queues from `media` within the in-flight byte and batch budgets.
-    pub(crate) fn next<R: Source>(&mut self, media: &mut Media<R>) -> MediaEvent {
+    pub(crate) fn next<R: Source>(
+        &mut self,
+        media: &mut Media<R>,
+    ) -> Result<MediaPreparedItem, MediaPipelineError> {
         let max_in_flight_batches = self.workers * 2;
         while self.source_end.is_none()
             && self.submitted_batches - self.collected_batches < max_in_flight_batches
-            && (self.submitted_batches == self.collected_batches
-                || self.in_flight_bytes < MAX_IN_FLIGHT_BYTES)
-            && self.pending.is_none_or(|(range, _)| {
-                self.submitted_batches == self.collected_batches
-                    || self.in_flight_bytes + range.bytes <= MAX_IN_FLIGHT_BYTES
-            })
+            && self.free_bytes > 0
+            && self
+                .pending
+                .is_none_or(|(range, _)| range.bytes <= self.free_bytes)
         {
             let mut batch_items = Vec::with_capacity(MEDIA_BATCH_PACKETS);
-            let mut batch_bytes = 0usize;
             for _ in 0..MEDIA_BATCH_PACKETS {
                 let (range, next_cursor) = if let Some(pending) = self.pending.take() {
                     pending
                 } else {
                     if self.read_cursor.packet() >= self.end_packet {
-                        self.source_end = Some(MediaSourceEnd::RangeEnd);
+                        self.source_end = Some(MediaPipelineError::End);
                         break;
                     }
                     let mut next = self.read_cursor;
                     match media.next_range(&mut next) {
                         Ok(Some(range)) => (range, next),
                         Ok(None) => {
-                            self.source_end = Some(MediaSourceEnd::Eof);
+                            self.source_end = Some(MediaPipelineError::End);
                             break;
                         }
                         Err(err) => {
-                            self.source_end = Some(MediaSourceEnd::Error(err));
+                            self.source_end = Some(MediaPipelineError::Source(err));
                             break;
                         }
                     }
                 };
 
-                let has_in_flight =
-                    self.submitted_batches > self.collected_batches || !batch_items.is_empty();
-                if has_in_flight && self.in_flight_bytes + batch_bytes + range.bytes > MAX_IN_FLIGHT_BYTES {
+                if range.bytes > self.free_bytes {
                     self.pending = Some((range, next_cursor));
                     break;
                 }
 
                 let mut bytes = Vec::with_capacity(range.bytes);
                 if let Err(err) = media.read_payload(range, &mut bytes) {
-                    self.source_end = Some(MediaSourceEnd::Error(err));
+                    self.source_end = Some(MediaPipelineError::Source(err));
                     break;
                 }
                 let index = self.read_cursor.packet();
                 self.read_cursor = next_cursor;
-                batch_bytes += bytes.len();
+                self.free_bytes -= range.bytes;
                 batch_items.push((index, next_cursor, bytes));
             }
             if batch_items.is_empty() {
                 break;
             }
             let w = self.submitted_batches % self.workers;
-            if self.job_txs[w]
+            self.job_txs[w]
                 .send(MediaJobBatch { items: batch_items })
-                .is_err()
-            {
-                return MediaEvent::WorkerFailed;
-            }
+                .map_err(|_| MediaPipelineError::WorkerFailed)?;
             self.submitted_batches += 1;
-            self.in_flight_bytes += batch_bytes;
         }
 
-        if let Some(item) = self.ready.pop_front() {
-            return MediaEvent::Packet(item);
-        }
-
-        if self.collected_batches < self.submitted_batches {
+        if self.ready.len() == 0 && self.collected_batches < self.submitted_batches {
             let w = self.collected_batches % self.workers;
-            let Ok(batch) = self.res_rxs[w].recv() else {
-                return MediaEvent::WorkerFailed;
-            };
+            self.ready = self.res_rxs[w]
+                .recv()
+                .map_err(|_| MediaPipelineError::WorkerFailed)?
+                .into_iter();
             self.collected_batches += 1;
-            for (index, next_cursor, payload_bytes, prepared) in batch.items {
-                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(payload_bytes);
-                self.ready.push_back(MediaPreparedItem {
-                    index,
-                    next_cursor,
-                    prepared,
-                    worker_id: w,
-                });
-            }
-            if let Some(item) = self.ready.pop_front() {
-                return MediaEvent::Packet(item);
-            }
         }
-
-        match self.source_end.take() {
-            Some(MediaSourceEnd::RangeEnd) => MediaEvent::RangeEnd,
-            Some(MediaSourceEnd::Eof) => MediaEvent::Eof,
-            None => MediaEvent::WorkerFailed,
-            Some(MediaSourceEnd::Error(err)) => MediaEvent::SourceError(err),
-        }
+        let item = self.ready.next().ok_or_else(|| {
+            self.source_end
+                .take()
+                .unwrap_or(MediaPipelineError::WorkerFailed)
+        })?;
+        self.free_bytes += item.payload_bytes;
+        Ok(item)
     }
 }
 
@@ -481,6 +467,53 @@ impl Drop for MediaPipeline {
         self.rec_txs.clear();
         for handle in self.handles.drain(..) {
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_streams::{LAYOUTS, caf, mp4, streams};
+    use apac_core::FastDecoder;
+    use std::io::Cursor;
+
+    #[test]
+    fn media_pipeline_keeps_ready_payloads_charged_until_taken() {
+        let cookie = &streams()[0].cookie;
+        // Invalid packets stay in PreparedPacket for ordered error reporting.
+        // Scale the budget down so a full-size packet can follow a partial batch.
+        let sizes = [1, 1, 13, 16, 2, 2, 2, 2, 16];
+        let packets = sizes.map(|n| vec![0xff; n]);
+        let budget = 16;
+        for file in [
+            caf(cookie, &packets).unwrap(),
+            mp4(cookie, &packets, LAYOUTS[0]).unwrap(),
+        ] {
+            let mut media = Media::open(Cursor::new(file)).unwrap();
+            let worker = FastDecoder::from_cookie(cookie).unwrap().worker();
+            let mut pipeline =
+                MediaPipeline::start(worker, 2, media.start(), sizes.len() as u64).unwrap();
+            assert_eq!(pipeline.free_bytes, 16 * 1024 * 1024);
+            pipeline.free_bytes = budget;
+            for taken in 0..sizes.len() {
+                let item = pipeline.next(&mut media).unwrap();
+                assert_eq!(item.index, taken as u64);
+                assert_eq!(item.next_cursor.packet(), item.index + 1);
+                let loaded = pipeline.read_cursor.packet() as usize;
+                let buffered = sizes[taken..loaded].iter().sum::<usize>();
+                assert!(buffered <= budget);
+                assert_eq!(pipeline.free_bytes, budget - buffered + sizes[taken]);
+                if taken < 3 {
+                    assert_eq!(loaded, 3);
+                    assert_eq!(media.track().max_packet_bytes, 13);
+                }
+            }
+            assert_eq!(pipeline.free_bytes, budget);
+            assert!(matches!(
+                pipeline.next(&mut media),
+                Err(MediaPipelineError::End)
+            ));
         }
     }
 }

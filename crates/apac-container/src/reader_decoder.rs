@@ -1,10 +1,12 @@
-//! The decoder selected for a reader opened with an explicit precision.
+//! The decoder selected for a reader or playback opened with an explicit precision.
 use apac_core::{
-    Decoder, FastDecoder, FrameInfo, StreamInfo, error::Result, inspect::MetadataState,
+    AdvanceInfo, Checkpoint, Decoder, FastDecoder, FrameInfo, StreamInfo, error::Result,
+    inspect::MetadataState,
 };
 
-/// The live decoder of a precision-selecting reader, including committed
-/// metadata and synthesis overlap. Match the variant for backend-specific APIs.
+/// The live decoder of a precision-selecting reader or playback, including
+/// committed metadata and synthesis overlap. Match the variant for
+/// backend-specific APIs.
 #[derive(Clone)]
 pub enum ReaderDecoder {
     /// Frozen arithmetic, including HOA and composite fallbacks.
@@ -41,6 +43,38 @@ impl ReaderDecoder {
             Self::Fast(d) => d.decode(packet, out),
         }
     }
+
+    /// Advance committed cross-packet metadata without producing PCM.
+    pub fn advance(&mut self, packet: &[u8]) -> Result<AdvanceInfo> {
+        match self {
+            Self::Frozen(d) => d.advance(packet),
+            Self::Fast(d) => d.advance(packet),
+        }
+    }
+
+    /// Save the cross-packet parsing state at the current packet boundary.
+    pub fn checkpoint(&self) -> Checkpoint {
+        match self {
+            Self::Frozen(d) => d.checkpoint(),
+            Self::Fast(d) => d.checkpoint(),
+        }
+    }
+
+    /// Restore a [`Checkpoint`] of this decoder or its clones, clearing overlap.
+    pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
+        match self {
+            Self::Frozen(d) => d.restore(checkpoint),
+            Self::Fast(d) => d.restore(checkpoint),
+        }
+    }
+
+    /// Reset committed metadata and synthesis overlap to initial state.
+    pub fn reset(&mut self) {
+        match self {
+            Self::Frozen(d) => d.reset(),
+            Self::Fast(d) => d.reset(),
+        }
+    }
 }
 
 pub(super) use sealed::BackendMut;
@@ -53,6 +87,7 @@ mod sealed {
     pub trait Sealed {
         fn backend_mut(&mut self) -> BackendMut<'_>;
         fn fast(&self) -> Option<&FastDecoder>;
+        fn scanner_ref(&self) -> &Decoder;
     }
     impl Sealed for Decoder {
         fn backend_mut(&mut self) -> BackendMut<'_> {
@@ -60,6 +95,9 @@ mod sealed {
         }
         fn fast(&self) -> Option<&FastDecoder> {
             None
+        }
+        fn scanner_ref(&self) -> &Decoder {
+            self
         }
     }
     impl Sealed for ReaderDecoder {
@@ -75,12 +113,18 @@ mod sealed {
                 Self::Frozen(_) => None,
             }
         }
+        fn scanner_ref(&self) -> &Decoder {
+            match self {
+                Self::Frozen(d) => d,
+                Self::Fast(d) => d.scanner(),
+            }
+        }
     }
 }
 
-/// Backend type returned by [`crate::Reader::decoder`] and [`crate::Reader::finish`].
-/// [`crate::Reader::open`] retains its concrete [`Decoder`]. Explicit precision
-/// selection returns a [`ReaderDecoder`].
+/// Backend type returned by [`crate::Reader::decoder`], [`crate::Reader::finish`],
+/// and [`crate::Playback::decoder`]. Default constructors retain concrete
+/// [`Decoder`]; explicit precision selection returns a [`ReaderDecoder`].
 pub trait ReaderBackend: sealed::Sealed {
     /// Output format and layout.
     fn info(&self) -> StreamInfo<'_>;

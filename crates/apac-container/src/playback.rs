@@ -4,11 +4,15 @@
 //! scan discrete-channel packets on several threads, and a discrete-channel
 //! index can be saved and loaded again for the same input.
 use crate::{
-    Error, Media, PacketCursor, ReadError, Source,
+    Error, Media, PacketCursor, Precision, ReadError, ReaderBackend, ReaderDecoder, Source,
+    fast_pipeline::{MediaEvent, MediaPipeline},
     media::PacketRange,
+    reader_decoder::BackendMut,
     saved::{self, SavedIndex},
 };
-use apac_core::{Checkpoint, Decoder, PacketScanner, ScannedPacket, StreamKind};
+use apac_core::{
+    Checkpoint, Decoder, FastDecoder, PacketScanner, ScannedPacket, StreamKind, error::DecodeError,
+};
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
@@ -440,11 +444,14 @@ impl<'scope> ScanAhead<'scope> {
 /// No packet is skipped and no state is guessed, so positions after it
 /// cannot be reached; earlier positions stay seekable. A source error is
 /// reported the same way and may succeed when retried.
-pub struct Playback<R> {
+pub struct Playback<R, D = Decoder> {
     /// Accepts only the batches of its own indexers.
     id: u64,
     media: Media<R>,
-    decoder: Decoder,
+    decoder: D,
+    precision: Precision,
+    fast_threads: usize,
+    pipeline: Option<MediaPipeline>,
     /// The next packet for `decoder`.
     cursor: PacketCursor,
     /// Whether the decoder's overlap equals a sequential decode's at
@@ -475,6 +482,45 @@ impl<R: Source> Playback<R> {
     /// and rejection texts of [`Reader::open`](crate::Reader::open), and
     /// position the output at the first valid frame.
     pub fn open_with(media: Media<R>, options: PlaybackOptions) -> Result<Self, ReadError<Error>> {
+        Self::open_backend(media, options, Precision::Frozen, 1, Decoder::new)
+    }
+    /// Like [`Playback::open_with`], selecting numerical [`Precision`] and
+    /// worker thread count for fast discrete-channel streaming (`threads == 0`
+    /// picks an automatic worker count up to 8; `threads == 1` decodes on the
+    /// calling thread with no background threads; non-discrete streams
+    /// automatically fall back to [`Precision::Frozen`]).
+    ///
+    /// When `threads > 1` (or `0` on multi-core systems) and the fast backend
+    /// is active, [`Playback::read`] prefetches upcoming valid-audio packets on
+    /// background threads in bounded memory (up to 16 MiB of raw packets in
+    /// flight) while committing overlap-add, checkpoints and errors in exact
+    /// packet order. As with [`Playback::extend_index_parallel`], packets after
+    /// a failing one may have been read ahead, while position and decoder state
+    /// stop cleanly at the failing packet.
+    pub fn open_with_precision(
+        media: Media<R>,
+        options: PlaybackOptions,
+        precision: Precision,
+        threads: usize,
+    ) -> Result<Playback<R, ReaderDecoder>, ReadError<Error>> {
+        Playback::open_backend(media, options, precision, threads, |config| {
+            if precision == Precision::Fast
+                && let Ok(d) = FastDecoder::new(config)
+            {
+                return Ok(ReaderDecoder::Fast(Box::new(d)));
+            }
+            Decoder::new(config).map(|d| ReaderDecoder::Frozen(Box::new(d)))
+        })
+    }
+}
+impl<R: Source, D: ReaderBackend> Playback<R, D> {
+    fn open_backend(
+        media: Media<R>,
+        options: PlaybackOptions,
+        precision: Precision,
+        threads: usize,
+        build: impl FnOnce(&apac_core::Config) -> Result<D, DecodeError>,
+    ) -> Result<Self, ReadError<Error>> {
         if options.checkpoint_interval == 0 || options.max_checkpoints < 2 {
             return Err(invalid(
                 "SQ access",
@@ -482,7 +528,7 @@ impl<R: Source> Playback<R> {
             ));
         }
         let track = media.track();
-        let decoder = Decoder::new(&track.config).map_err(|error| ReadError::Decode {
+        let decoder = build(&track.config).map_err(|error| ReadError::Decode {
             error,
             packet_index: None,
         })?;
@@ -502,6 +548,18 @@ impl<R: Source> Playback<R> {
                 ),
             ));
         }
+        let resolved_threads = if decoder.fast().is_some() {
+            if threads == 0 {
+                thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+            } else {
+                threads
+            }
+        } else {
+            1
+        };
         let priming = track.table.priming_frames as u64;
         let end = priming + track.table.valid_frames as u64;
         let samples = vec![0f32; 1024 * info.channel_count as usize];
@@ -509,12 +567,15 @@ impl<R: Source> Playback<R> {
         let index = SeekIndex {
             interval: options.checkpoint_interval,
             max: options.max_checkpoints,
-            entries: vec![(cursor, decoder.checkpoint())],
+            entries: vec![(cursor, decoder.scanner_ref().checkpoint())],
         };
         Ok(Self {
             id: NEXT_PLAYBACK.fetch_add(1, Ordering::Relaxed),
             media,
             decoder,
+            precision,
+            fast_threads: resolved_threads,
+            pipeline: None,
             cursor,
             synthesized: true,
             output: priming,
@@ -529,8 +590,24 @@ impl<R: Source> Playback<R> {
             stats: PlaybackStats::default(),
         })
     }
+    /// Requested numerical precision mode.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+    /// Whether the fast Float32 discrete-channel decoder is active for this stream.
+    pub fn fast_active(&self) -> bool {
+        self.decoder.fast().is_some()
+    }
+    /// Worker thread count used when [`Playback::fast_active`] is true (`1` = calling thread).
+    pub fn fast_threads(&self) -> usize {
+        self.fast_threads
+    }
+    /// The fast decoder when active.
+    pub fn fast_decoder(&self) -> Option<&FastDecoder> {
+        self.decoder.fast()
+    }
     /// The decoder, in the state after the last processed packet.
-    pub fn decoder(&self) -> &Decoder {
+    pub fn decoder(&self) -> &D {
         &self.decoder
     }
     /// The input.
@@ -597,39 +674,114 @@ impl<R: Source> Playback<R> {
             let target = self.output / 1024;
             let index = self.cursor.packet();
             if self.index.due(index) {
-                self.index.push(self.cursor, self.decoder.checkpoint());
-            }
-            let mut cursor = self.cursor;
-            if self
-                .media
-                .read_packet(&mut cursor, &mut self.packet)
-                .map_err(ReadError::Source)?
-                .is_none()
-            {
-                // Opening checked that the packets cover the valid audio.
-                return Err(invalid(
-                    "SQ access",
-                    "packet table ended before the valid audio",
-                ));
+                self.index
+                    .push(self.cursor, self.decoder.scanner_ref().checkpoint());
             }
             let failed = |error| ReadError::Decode {
                 error,
                 packet_index: Some(index),
             };
             if index + 1 < target {
-                self.decoder.advance(&self.packet).map_err(failed)?;
+                self.pipeline = None;
+                let mut cursor = self.cursor;
+                if self
+                    .media
+                    .read_packet(&mut cursor, &mut self.packet)
+                    .map_err(ReadError::Source)?
+                    .is_none()
+                {
+                    // Opening checked that the packets cover the valid audio.
+                    return Err(invalid(
+                        "SQ access",
+                        "packet table ended before the valid audio",
+                    ));
+                }
+                match self.decoder.backend_mut() {
+                    BackendMut::Frozen(d) => d.advance(&self.packet),
+                    BackendMut::Fast(d) => d.advance(&self.packet),
+                }
+                .map_err(failed)?;
                 self.cursor = cursor;
                 self.synthesized = false;
                 self.stats.advanced_packets += 1;
                 continue;
             }
             debug_assert!(self.synthesized || index + 1 == target);
-            self.decoder
-                .decode(&self.packet, &mut self.samples)
+            let end_packet = self.end.div_ceil(1024);
+            if self.fast_threads > 1
+                && self.pipeline.is_none()
+                && end_packet.saturating_sub(index) >= 2
+            {
+                let worker = self
+                    .decoder
+                    .fast()
+                    .expect("fast workers require fast precision")
+                    .worker();
+                self.pipeline =
+                    MediaPipeline::start(worker, self.fast_threads, self.cursor, end_packet);
+                if self.pipeline.is_none() {
+                    self.fast_threads = 1;
+                }
+            }
+            if let Some(pipeline) = &mut self.pipeline {
+                match pipeline.next(&mut self.media) {
+                    MediaEvent::Packet(item) => {
+                        debug_assert_eq!(item.index, index);
+                        let BackendMut::Fast(fast) = self.decoder.backend_mut() else {
+                            unreachable!("media pipeline requires fast decoder");
+                        };
+                        match fast.finish_prepared(item.prepared, &mut self.samples) {
+                            Ok((_, recycled)) => {
+                                pipeline.recycle(item.worker_id, recycled);
+                                self.cursor = item.next_cursor;
+                                self.synthesized = true;
+                                self.stats.decoded_packets += 1;
+                            }
+                            Err(error) => {
+                                self.pipeline = None;
+                                return Err(failed(error));
+                            }
+                        }
+                    }
+                    MediaEvent::RangeEnd | MediaEvent::Eof => {
+                        self.pipeline = None;
+                        return Err(invalid(
+                            "SQ access",
+                            "packet table ended before the valid audio",
+                        ));
+                    }
+                    MediaEvent::SourceError(err) => {
+                        self.pipeline = None;
+                        return Err(ReadError::Source(err));
+                    }
+                    MediaEvent::WorkerFailed => {
+                        self.pipeline = None;
+                        return Err(invalid("SQ decoder", "fast worker disconnected"));
+                    }
+                }
+            } else {
+                let mut cursor = self.cursor;
+                if self
+                    .media
+                    .read_packet(&mut cursor, &mut self.packet)
+                    .map_err(ReadError::Source)?
+                    .is_none()
+                {
+                    // Opening checked that the packets cover the valid audio.
+                    return Err(invalid(
+                        "SQ access",
+                        "packet table ended before the valid audio",
+                    ));
+                }
+                match self.decoder.backend_mut() {
+                    BackendMut::Frozen(d) => d.decode(&self.packet, &mut self.samples),
+                    BackendMut::Fast(d) => d.decode(&self.packet, &mut self.samples),
+                }
                 .map_err(failed)?;
-            self.cursor = cursor;
-            self.synthesized = true;
-            self.stats.decoded_packets += 1;
+                self.cursor = cursor;
+                self.synthesized = true;
+                self.stats.decoded_packets += 1;
+            }
             let raw = index * 1024;
             let first = raw.max(self.output);
             let last = (raw + 1024).min(self.end);
@@ -639,10 +791,14 @@ impl<R: Source> Playback<R> {
                 out[..frames * channels]
                     .copy_from_slice(&self.samples[from..from + frames * channels]);
                 self.output = last;
+                if last >= self.end {
+                    self.pipeline = None;
+                }
                 return Ok(frames);
             }
             self.stats.warmup_packets += 1;
         }
+        self.pipeline = None;
         if !self.ended {
             // A checkpoint ahead of playback has already checked its table
             // prefix. This also makes a seek to EOF use any existing index.
@@ -669,6 +825,9 @@ impl<R: Source> Playback<R> {
             ));
         }
         let output = self.priming + frame;
+        if output != self.output {
+            self.pipeline = None;
+        }
         let target = output / 1024;
         let next = self.cursor.packet();
         let start = target.saturating_sub(1);
@@ -676,13 +835,16 @@ impl<R: Source> Playback<R> {
             || (self.synthesized && next == target)
             || (target > 0 && next <= start && self.index.before(start).0.packet() <= next);
         if !continues {
+            self.pipeline = None;
             let (cursor, checkpoint) = self.index.before(start);
-            self.decoder
-                .restore(checkpoint)
-                .map_err(|error| ReadError::Decode {
-                    error,
-                    packet_index: None,
-                })?;
+            match self.decoder.backend_mut() {
+                BackendMut::Frozen(d) => d.restore(checkpoint),
+                BackendMut::Fast(d) => d.restore(checkpoint),
+            }
+            .map_err(|error| ReadError::Decode {
+                error,
+                packet_index: None,
+            })?;
             self.cursor = *cursor;
             self.synthesized = cursor.packet() == 0;
             self.stats.restored_checkpoints += 1;
@@ -720,10 +882,15 @@ impl<R: Source> Playback<R> {
         if self.complete || max_packets == 0 {
             return Ok(self.complete);
         }
-        resume_scanner(&mut self.scanner, &self.decoder, self.index.last())?;
+        resume_scanner(
+            &mut self.scanner,
+            self.decoder.scanner_ref(),
+            self.index.last(),
+        )?;
         let start = self.scanner.as_ref().expect("scanner").1;
         let remaining = self.media.track().packet_count - start.packet();
-        let Some(plan) = ScanPlan::new(&self.decoder, threads, max_packets, remaining) else {
+        let Some(plan) = ScanPlan::new(self.decoder.scanner_ref(), threads, max_packets, remaining)
+        else {
             return self.extend(max_packets, None);
         };
         thread::scope(|scope| {
@@ -773,7 +940,7 @@ impl<R: Source> Playback<R> {
             ));
         }
         let (cursor, checkpoint) = self.index.last();
-        let mut decoder = self.decoder.clone();
+        let mut decoder = self.decoder.scanner_ref().clone();
         decoder
             .restore(checkpoint)
             .map_err(|error| ReadError::Decode {
@@ -877,7 +1044,7 @@ impl<R: Source> Playback<R> {
                 "input digest belongs to a different playback",
             ));
         }
-        if !saves_checkpoints(&self.decoder) {
+        if !saves_checkpoints(self.decoder.scanner_ref()) {
             return Err(saved::invalid(UNSAVED_KIND));
         }
         if self.media.track().revision.is_some() {
@@ -889,6 +1056,7 @@ impl<R: Source> Playback<R> {
         }
         let states = self
             .decoder
+            .scanner_ref()
             .save_checkpoints(self.index.entries.iter().map(|(_, checkpoint)| checkpoint))
             .ok_or_else(|| saved::invalid("the index state cannot be saved"))?;
         let track = self.media.track();

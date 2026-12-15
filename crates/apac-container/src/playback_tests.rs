@@ -30,7 +30,10 @@ fn bits(pcm: &[f32]) -> Vec<u32> {
     pcm.iter().map(|v| v.to_bits()).collect()
 }
 /// Up to `limit` frames from the playback position, as bits.
-pub(super) fn take<R: Source>(playback: &mut Playback<R>, limit: u64) -> Vec<u32> {
+pub(super) fn take<R: Source, D: ReaderBackend>(
+    playback: &mut Playback<R, D>,
+    limit: u64,
+) -> Vec<u32> {
     let channels = playback.decoder().info().channel_count as usize;
     let mut pcm = vec![0f32; 1024 * channels];
     let mut out = vec![];
@@ -1409,6 +1412,374 @@ fn a_parallel_indexer_stops_at_failing_packets_and_resumes() {
             take(&mut playback, 4000),
             reference[20000 * channels..24000 * channels]
         );
+    }
+}
+
+#[test]
+fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
+    fn send<T: Send>() {}
+    send::<Playback<std::fs::File, ReaderDecoder>>();
+
+    for input in inputs(24) {
+        let discrete = matches!(input.kind, StreamKind::Stereo | StreamKind::Channels);
+        // Reference fast PCM from Reader::open_with_precision (single-threaded).
+        let fast_ref = {
+            let is_caf = input.file.starts_with(b"caff");
+            let mut out = Vec::new();
+            let mut pcm = vec![0f32; 1024 * input.channels];
+            if is_caf {
+                let mut reader = Reader::open_with_precision(
+                    CafReader::new(Shared::new(&input.file)).unwrap(),
+                    None,
+                    None,
+                    Access::Sequential,
+                    Precision::Fast,
+                    1,
+                )
+                .unwrap();
+                assert_eq!(reader.fast_active(), discrete, "{}", input.name);
+                while let n @ 1.. = reader.read(&mut pcm).unwrap() {
+                    out.extend(bits(&pcm[..n * input.channels]));
+                }
+            } else {
+                let mut reader = Reader::open_with_precision(
+                    Mp4Reader::new(Shared::new(&input.file)).unwrap(),
+                    None,
+                    None,
+                    Access::Sequential,
+                    Precision::Fast,
+                    1,
+                )
+                .unwrap();
+                assert_eq!(reader.fast_active(), discrete, "{}", input.name);
+                while let n @ 1.. = reader.read(&mut pcm).unwrap() {
+                    out.extend(bits(&pcm[..n * input.channels]));
+                }
+            }
+            out
+        };
+
+        for threads in [1, 4, 0] {
+            let media = Media::open(Shared::new(&input.file)).unwrap();
+            let mut playback = Playback::open_with_precision(
+                media,
+                PlaybackOptions::default(),
+                Precision::Fast,
+                threads,
+            )
+            .unwrap();
+            assert_eq!(playback.precision(), Precision::Fast);
+            assert_eq!(playback.fast_active(), discrete, "{}", input.name);
+            if !discrete {
+                assert_eq!(playback.fast_threads(), 1, "{}", input.name);
+                assert!(playback.fast_decoder().is_none(), "{}", input.name);
+            } else {
+                assert!(playback.fast_decoder().is_some(), "{}", input.name);
+                if threads > 0 {
+                    assert_eq!(playback.fast_threads(), threads, "{}", input.name);
+                } else {
+                    assert!(
+                        (1..=8).contains(&playback.fast_threads()),
+                        "{}",
+                        input.name
+                    );
+                }
+            }
+
+            let got = take(&mut playback, u64::MAX);
+            assert_eq!(got, fast_ref, "{} threads={threads}", input.name);
+            let mut pcm = vec![0f32; 1024 * input.channels];
+            assert_eq!(playback.read(&mut pcm).unwrap(), 0);
+            assert_eq!(playback.position(), playback.frames());
+
+            if discrete {
+                let max_diff = got
+                    .iter()
+                    .zip(&input.reference)
+                    .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "{} threads={threads}: max_diff={max_diff}",
+                    input.name
+                );
+            } else {
+                assert_eq!(got, input.reference, "{} fallback bit-exact", input.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_playback_seeks_and_thinning_match_sequential_fast_decode() {
+    let options = PlaybackOptions {
+        checkpoint_interval: 3,
+        max_checkpoints: 4,
+    };
+    for input in inputs(28) {
+        let mut baseline = Playback::open_with_precision(
+            Media::open(Shared::new(&input.file)).unwrap(),
+            PlaybackOptions::default(),
+            Precision::Fast,
+            1,
+        )
+        .unwrap();
+        let fast_all = take(&mut baseline, u64::MAX);
+        let frames = input.frames();
+        let targets = [
+            0,
+            1,
+            777,
+            4096,
+            frames / 2,
+            frames.saturating_sub(3000),
+            frames.saturating_sub(1),
+            frames,
+            2048,
+            0,
+        ];
+
+        for threads in [1, 4] {
+            for preindex in [false, true] {
+                let mut playback = Playback::open_with_precision(
+                    Media::open(Shared::new(&input.file)).unwrap(),
+                    options,
+                    Precision::Fast,
+                    threads,
+                )
+                .unwrap();
+                if preindex {
+                    assert!(
+                        playback
+                            .extend_index_parallel(u64::MAX, NonZeroUsize::new(4).unwrap())
+                            .unwrap()
+                    );
+                    assert!(playback.index_complete());
+                }
+                for &target in &targets {
+                    playback.seek(target).unwrap();
+                    let want_frames = 3500.min(frames - target);
+                    let got = take(&mut playback, want_frames);
+                    let start = target as usize * input.channels;
+                    let end = (target + want_frames) as usize * input.channels;
+                    assert_eq!(
+                        got,
+                        fast_all[start..end],
+                        "{} threads={threads} preindex={preindex} target={target}",
+                        input.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_and_frozen_saved_indexes_are_interoperable() {
+    let options = PlaybackOptions {
+        checkpoint_interval: 4,
+        max_checkpoints: 32,
+    };
+    let discrete_inputs: Vec<_> = inputs(24)
+        .into_iter()
+        .filter(|i| matches!(i.kind, StreamKind::Stereo | StreamKind::Channels))
+        .take(4)
+        .collect();
+    assert!(!discrete_inputs.is_empty());
+
+    for input in discrete_inputs {
+        let mut frozen = open(&input, options);
+        let mut fast = Playback::open_with_precision(
+            Media::open(Shared::new(&input.file)).unwrap(),
+            options,
+            Precision::Fast,
+            4,
+        )
+        .unwrap();
+        let fast_all = {
+            let mut p = Playback::open_with_precision(
+                Media::open(Shared::new(&input.file)).unwrap(),
+                options,
+                Precision::Fast,
+                1,
+            )
+            .unwrap();
+            take(&mut p, u64::MAX)
+        };
+
+        // Build index via background Indexer on both playbacks and save.
+        let mut frozen_indexer = frozen.indexer(Shared::new(&input.file)).unwrap();
+        let mut fast_indexer = fast.indexer(Shared::new(&input.file)).unwrap();
+        assert!(frozen_indexer.run(u64::MAX).unwrap());
+        assert!(
+            fast_indexer
+                .run_parallel(u64::MAX, NonZeroUsize::new(4).unwrap())
+                .unwrap()
+        );
+        assert!(frozen.merge_index(frozen_indexer.take_batch()).unwrap());
+        assert!(fast.merge_index(fast_indexer.take_batch()).unwrap());
+
+        let frozen_digest = frozen_indexer.input_digest().unwrap();
+        let fast_digest = fast_indexer.input_digest().unwrap();
+        let frozen_bytes = frozen.save_index(&frozen_digest).unwrap();
+        let fast_bytes = fast.save_index(&fast_digest).unwrap();
+        assert_eq!(frozen_bytes, fast_bytes, "{}", input.name);
+
+        // Load frozen-saved index into a fresh Fast playback (4 threads).
+        let mut loaded_fast = Playback::open_with_precision(
+            Media::open(Shared::new(&input.file)).unwrap(),
+            options,
+            Precision::Fast,
+            4,
+        )
+        .unwrap();
+        let mut loader = loaded_fast.indexer(Shared::new(&input.file)).unwrap();
+        assert!(loader.load_index(&frozen_bytes).unwrap());
+        assert!(loaded_fast.merge_index(loader.take_batch()).unwrap());
+        assert!(loaded_fast.index_complete());
+        let pos = input.frames() / 2;
+        loaded_fast.seek(pos).unwrap();
+        let want = 4096.min(input.frames() - pos);
+        assert_eq!(
+            take(&mut loaded_fast, want),
+            fast_all[pos as usize * input.channels..(pos + want) as usize * input.channels],
+            "{}",
+            input.name
+        );
+
+        // Load fast-saved index into a fresh Frozen playback.
+        let mut loaded_frozen = open(&input, options);
+        let mut loader = loaded_frozen.indexer(Shared::new(&input.file)).unwrap();
+        assert!(loader.load_index(&fast_bytes).unwrap());
+        assert!(loaded_frozen.merge_index(loader.take_batch()).unwrap());
+        assert!(loaded_frozen.index_complete());
+        loaded_frozen.seek(pos).unwrap();
+        assert_eq!(
+            take(&mut loaded_frozen, want),
+            input.slice(pos, want),
+            "{}",
+            input.name
+        );
+    }
+}
+
+#[test]
+fn fast_playback_stops_at_failing_packet_and_recovers_from_source_error() {
+    // 1. Failing decode packet (packet 27) stops cleanly in both 1-thread and 4-thread fast modes.
+    let (file, _frozen_ref, channels) = failing_input();
+    let mut baseline = Playback::open_with_precision(
+        Media::open(Shared::new(&file)).unwrap(),
+        PlaybackOptions::default(),
+        Precision::Fast,
+        1,
+    )
+    .unwrap();
+    let mut pcm = vec![0f32; 1024 * channels];
+    let mut fast_prefix = Vec::new();
+    let expected_err = loop {
+        match baseline.read(&mut pcm) {
+            Ok(n) => fast_prefix.extend(bits(&pcm[..n * channels])),
+            Err(err) => break err,
+        }
+    };
+    let stopped = 27 * 1024 - PRIMING as u64;
+    assert_eq!(baseline.position(), stopped);
+    assert!(matches!(
+        expected_err,
+        ReadError::Decode {
+            packet_index: Some(27),
+            ..
+        }
+    ));
+
+    for threads in [1, 4] {
+        let mut playback = Playback::open_with_precision(
+            Media::open(Shared::new(&file)).unwrap(),
+            PlaybackOptions::default(),
+            Precision::Fast,
+            threads,
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        let err = loop {
+            match playback.read(&mut pcm) {
+                Ok(n) => got.extend(bits(&pcm[..n * channels])),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(playback.position(), stopped, "threads={threads}");
+        assert_eq!(got, fast_prefix, "threads={threads}");
+        assert!(
+            matches!(
+                err,
+                ReadError::Decode {
+                    packet_index: Some(27),
+                    ..
+                }
+            ),
+            "threads={threads}: {err:?}"
+        );
+        // Retrying fails at the same packet without moving position.
+        assert_eq!(playback.read(&mut pcm).unwrap_err(), err);
+        assert_eq!(playback.position(), stopped);
+        // Seeking before the failing packet works normally.
+        playback.seek(5000).unwrap();
+        assert_eq!(
+            take(&mut playback, 4000),
+            fast_prefix[5000 * channels..9000 * channels],
+            "threads={threads}"
+        );
+    }
+
+    // 2. Recoverable source error keeps position and finishes bit-identically after recovery.
+    // Use enough packets (80) to exceed the 4-worker prefetch window (32 packets) so
+    // truncating after two reads hits a real source error during streaming.
+    let discrete = inputs(80)
+        .into_iter()
+        .find(|i| matches!(i.kind, StreamKind::Stereo | StreamKind::Channels))
+        .unwrap();
+    let fast_all = {
+        let mut p = Playback::open_with_precision(
+            Media::open(Shared::new(&discrete.file)).unwrap(),
+            PlaybackOptions::default(),
+            Precision::Fast,
+            1,
+        )
+        .unwrap();
+        take(&mut p, u64::MAX)
+    };
+    for threads in [1, 4] {
+        let shared = Shared::new(&discrete.file);
+        let mut playback = Playback::open_with_precision(
+            Media::open(shared.clone()).unwrap(),
+            PlaybackOptions::default(),
+            Precision::Fast,
+            threads,
+        )
+        .unwrap();
+        let mut pcm = vec![0f32; 1024 * discrete.channels];
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let n = playback.read(&mut pcm).unwrap();
+            got.extend(bits(&pcm[..n * discrete.channels]));
+        }
+        shared.truncate(discrete.file.len() as u64 - discrete.file.len() as u64 / 4);
+        let err = loop {
+            match playback.read(&mut pcm) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    got.extend(bits(&pcm[..n * discrete.channels]));
+                }
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(err, ReadError::Source(_)), "{err:?}");
+        let pos = playback.position();
+        assert_eq!(playback.read(&mut pcm).unwrap_err(), err);
+        assert_eq!(playback.position(), pos);
+        shared.replace(discrete.file.clone());
+        got.extend(take(&mut playback, u64::MAX));
+        assert_eq!(got, fast_all, "threads={threads}");
     }
 }
 

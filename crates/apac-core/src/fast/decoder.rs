@@ -915,6 +915,56 @@ impl FastDecoder {
         self.scanner.advance(packet)
     }
 
+    /// Borrow the underlying prefix scanner decoder, which holds the committed
+    /// cross-packet metadata state and checkpoint identity.
+    pub fn scanner(&self) -> &crate::Decoder {
+        &self.scanner
+    }
+
+    /// Save the cross-packet parsing state at the current packet boundary
+    /// (excluding synthesis overlap), compatible with [`crate::Decoder::checkpoint`].
+    pub fn checkpoint(&self) -> crate::Checkpoint {
+        self.scanner.checkpoint()
+    }
+
+    /// Restore a [`crate::Checkpoint`] of this decoder, its clones, or its
+    /// [`FastDecoder::scanner`], clearing synthesis overlap history. On error,
+    /// state is unchanged.
+    pub fn restore(&mut self, checkpoint: &crate::Checkpoint) -> Result<()> {
+        self.scanner.restore(checkpoint)?;
+        for overlap in &mut self.overlaps {
+            overlap.fill(0.0);
+        }
+        Ok(())
+    }
+
+    /// Stateless packet scanner for parallel prefix indexing, matching
+    /// [`crate::Decoder::packet_scanner`].
+    pub fn packet_scanner(&self) -> Option<crate::PacketScanner> {
+        self.scanner.packet_scanner()
+    }
+
+    /// Commit a packet scanned by [`FastDecoder::packet_scanner`] in packet
+    /// order, matching [`crate::Decoder::advance_scanned`].
+    pub fn advance_scanned(&mut self, packet: crate::ScannedPacket) -> Result<crate::AdvanceInfo> {
+        self.scanner.advance_scanned(packet)
+    }
+
+    /// Encode checkpoints for a saved seek index, matching
+    /// [`crate::Decoder::save_checkpoints`].
+    pub fn save_checkpoints<'a>(
+        &self,
+        checkpoints: impl IntoIterator<Item = &'a crate::Checkpoint>,
+    ) -> Option<Vec<u8>> {
+        self.scanner.save_checkpoints(checkpoints)
+    }
+
+    /// Decode checkpoints saved by [`FastDecoder::save_checkpoints`] or
+    /// [`crate::Decoder::save_checkpoints`].
+    pub fn load_checkpoints(&self, bytes: &[u8]) -> Result<Vec<crate::Checkpoint>> {
+        self.scanner.load_checkpoints(bytes)
+    }
+
     /// Reset overlap and DRC state back to initial construction state.
     pub fn reset(&mut self) {
         self.scanner.reset();

@@ -4,6 +4,7 @@
 //!
 //! ```sh
 //! cargo run -p apac-container --example playback -- input.m4a output.f32
+//! cargo run -p apac-container --example playback -- input.m4a output.f32 --fast --threads 4
 //! cargo run -p apac-container --example playback -- input.caf output.f32 --index --start 480000 --frames 8192
 //! cargo run -p apac-container --example playback -- input.m4a output.f32 --background
 //! cargo run -p apac-container --example playback -- input.caf output.f32 --index --index-threads 8
@@ -11,6 +12,10 @@
 //! ```
 //!
 //! `--start` and `--frames` select valid-audio frames (priming excluded);
+//! `--fast` enables fast discrete-channel Float32 decoding (`Precision::Fast`;
+//! HOA and composite streams fall back to frozen precision) and `--threads N`
+//! selects worker threads for fast streaming (`1` = calling thread, the
+//! default; `0` = auto up to 8).
 //! `--index` builds the whole seek index before seeking; `--background`
 //! builds it on a second thread with an `Indexer` while decoding, merging
 //! its batches between reads. `--index-threads N` lets either scan stereo,
@@ -20,10 +25,13 @@
 //! there is one that fits this input and build (`Indexer::load_index`),
 //! and saves the index there at the end when it was built or extended
 //! (`Playback::save_index`); HOA and composite streams are not saved.
-//! The output file must not exist yet. The PCM equals what
+//! The output file must not exist yet. Without `--fast`, the PCM equals what
 //! `mapac decode-sq` and the `decode_file` example write for the same
 //! range. Timings and counts go to stderr.
-use apac_container::{Error, IndexBatch, InputDigest, Media, Playback, ReadError};
+use apac_container::{
+    Error, IndexBatch, InputDigest, Media, Playback, PlaybackOptions, Precision, ReadError,
+    ReaderDecoder,
+};
 use std::{
     fs::File,
     io::{self, BufWriter, ErrorKind, Write},
@@ -39,6 +47,8 @@ use tempfile::NamedTempFile;
 struct Options {
     input: String,
     output: String,
+    precision: Precision,
+    threads: usize,
     index: bool,
     background: bool,
     index_threads: NonZeroUsize,
@@ -49,12 +59,14 @@ struct Options {
 
 fn options() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--index] [--background] [--index-threads N] [--index-file PATH] [--start N] [--frames N]";
+    let usage = "usage: playback <input.caf|input.mp4> <output.f32> [--fast] [--threads N] [--index] [--background] [--index-threads N] [--index-file PATH] [--start N] [--frames N]";
     let input = args.next().ok_or(usage)?;
     let output = args.next().ok_or(usage)?;
     let mut options = Options {
         input,
         output,
+        precision: Precision::Frozen,
+        threads: 1,
         index: false,
         background: false,
         index_threads: NonZeroUsize::MIN,
@@ -70,6 +82,13 @@ fn options() -> Result<Options, String> {
                 .map_err(|_| format!("{arg}: not a frame count: {value}"))
         };
         match arg.as_str() {
+            "--fast" => options.precision = Precision::Fast,
+            "--threads" => {
+                let value = value()?;
+                options.threads = value
+                    .parse()
+                    .map_err(|_| format!("{arg}: not a thread count: {value}"))?;
+            }
             "--index" => options.index = true,
             "--background" => options.background = true,
             "--index-threads" => {
@@ -128,11 +147,21 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
     let timer = Instant::now();
     let media =
         Media::open(File::open(&options.input).map_err(source)?).map_err(ReadError::Source)?;
-    let mut playback = Playback::open(media)?;
+    let mut playback = Playback::open_with_precision(
+        media,
+        PlaybackOptions::default(),
+        options.precision,
+        options.threads,
+    )?;
     let info = playback.decoder().info();
     let channels = info.channel_count as usize;
+    let mode = if playback.fast_active() {
+        format!("fast ({} threads)", playback.fast_threads())
+    } else {
+        "frozen".into()
+    };
     eprintln!(
-        "{}: {} Hz, {channels} channels, {:?}, {} frames; opened in {:.1} ms",
+        "{}: {} Hz, {channels} channels, {:?}, {} frames, {mode}; opened in {:.1} ms",
         playback.media().container(),
         info.sample_rate_hz,
         info.kind,
@@ -176,8 +205,9 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
             Err(error) => return Err(source(error)),
         }
     }
-    let index_state =
-        |p: &Playback<File>| (p.checkpoints(), p.checkpoint_interval(), p.index_complete());
+    let index_state = |p: &Playback<File, ReaderDecoder>| {
+        (p.checkpoints(), p.checkpoint_interval(), p.index_complete())
+    };
     let initial_index = index_state(&playback);
     if options.index {
         let timer = Instant::now();
@@ -208,11 +238,12 @@ fn run(options: &Options) -> Result<(), ReadError<Error>> {
         });
         background = Some((worker, received));
     }
-    let merge = |playback: &mut Playback<File>, received: &mpsc::Receiver<IndexBatch>| {
-        received
-            .try_iter()
-            .try_for_each(|batch| playback.merge_index(batch).map(|_| ()))
-    };
+    let merge =
+        |playback: &mut Playback<File, ReaderDecoder>, received: &mpsc::Receiver<IndexBatch>| {
+            received
+                .try_iter()
+                .try_for_each(|batch| playback.merge_index(batch).map(|_| ()))
+        };
     let file = File::create_new(&options.output).map_err(source)?;
     let mut output = BufWriter::new(file);
     let mut pcm = vec![0f32; 1024 * channels];

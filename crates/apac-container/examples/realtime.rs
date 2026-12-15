@@ -1,9 +1,10 @@
 //! Measure how much faster than real time `Playback` decodes CAF or MP4
-//! files on one thread, and how long single reads take against the audio
-//! they produce.
+//! files, and how long single reads take against the audio they produce.
 //!
 //! ```sh
 //! cargo run --release -p apac-container --example realtime -- a.caf b.m4a
+//! cargo run --release -p apac-container --example realtime -- --fast --threads 1 a.caf b.m4a
+//! cargo run --release -p apac-container --example realtime -- --fast --threads 8 a.caf b.m4a
 //! cargo run --release -p apac-container --example realtime -- --repeat 5 *.caf
 //! cargo run --release -p apac-container --example realtime -- --repeat 0 --index-threads 8 *.caf
 //! ```
@@ -11,15 +12,21 @@
 //! Each file is opened, decoded from start to end `--repeat` times (default
 //! 3; 0 measures indexing alone) and indexed once on a fresh `Playback`, with
 //! `Playback::extend_index_parallel` on `--index-threads` threads (default 1,
-//! which is `Playback::extend_index`). The speed is the audio duration over
-//! the decoding or indexing time; the median decoding pass is reported. Read
-//! times cover one `Playback::read` call (at most one packet, 1024 frames)
-//! over all passes and are compared with the 1024-frame budget at the
-//! stream's sample rate, which a decoder feeding an audio callback has to
+//! which is `Playback::extend_index`). `--fast` selects `Precision::Fast`
+//! (discrete-channel Float32 decoding; HOA and composite streams fall back to
+//! frozen precision), and `--threads N` sets fast decoding worker threads
+//! (`1` = calling thread, the default; `0` = auto up to 8). The speed is the
+//! audio duration over the decoding or indexing time; the median decoding pass
+//! is reported. Read times cover one `Playback::read` call (at most one packet,
+//! 1024 frames) over all passes and are compared with the 1024-frame budget at
+//! the stream's sample rate, which a decoder feeding an audio callback has to
 //! meet. One line per file goes to stdout, errors to stderr. Files with no
-//! valid audio frames
-//! report an error and do not stop the remaining files from being measured.
-use apac_container::{Error, Media, Playback, ReadError, Source};
+//! valid audio frames report an error and do not stop the remaining files from
+//! being measured.
+use apac_container::{
+    Error, Media, Playback, PlaybackOptions, Precision, ReadError, ReaderBackend, ReaderDecoder,
+    Source,
+};
 use std::{fs::File, num::NonZeroUsize, process::ExitCode, time::Instant};
 
 struct Row {
@@ -33,13 +40,22 @@ struct Row {
     reads_ms: Vec<f64>,
 }
 
-fn open(path: &str) -> Result<Playback<File>, ReadError<Error>> {
+fn open(
+    path: &str,
+    precision: Precision,
+    threads: usize,
+) -> Result<Playback<File, ReaderDecoder>, ReadError<Error>> {
     let file = File::open(path).map_err(|e| ReadError::Source(Error::from(e)))?;
-    Playback::open(Media::open(file).map_err(ReadError::Source)?)
+    Playback::open_with_precision(
+        Media::open(file).map_err(ReadError::Source)?,
+        PlaybackOptions::default(),
+        precision,
+        threads,
+    )
 }
 
-fn measure<R: Source>(
-    mut open_input: impl FnMut() -> Result<Playback<R>, ReadError<Error>>,
+fn measure<R: Source, D: ReaderBackend>(
+    mut open_input: impl FnMut() -> Result<Playback<R, D>, ReadError<Error>>,
     repeat: usize,
     index_threads: NonZeroUsize,
 ) -> Result<Row, ReadError<Error>> {
@@ -96,16 +112,22 @@ fn quantile(values: &[f64], q: f64) -> f64 {
 fn main() -> ExitCode {
     let mut repeat = 3;
     let mut index_threads = NonZeroUsize::MIN;
+    let mut precision = Precision::Frozen;
+    let mut threads = 1usize;
     let mut paths = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--repeat" || arg == "--index-threads" {
+        if arg == "--fast" {
+            precision = Precision::Fast;
+        } else if arg == "--repeat" || arg == "--index-threads" || arg == "--threads" {
             let Some(n) = args.next().and_then(|v| v.parse().ok()) else {
                 eprintln!("{arg}: expected a count");
                 return ExitCode::from(2);
             };
             if arg == "--repeat" {
                 repeat = n;
+            } else if arg == "--threads" {
+                threads = n;
             } else if let Some(n) = NonZeroUsize::new(n) {
                 index_threads = n;
             } else {
@@ -117,7 +139,9 @@ fn main() -> ExitCode {
         }
     }
     if paths.is_empty() {
-        eprintln!("usage: realtime [--repeat N] [--index-threads N] <input.caf|input.mp4>...");
+        eprintln!(
+            "usage: realtime [--fast] [--threads N] [--repeat N] [--index-threads N] <input.caf|input.mp4>..."
+        );
         return ExitCode::from(2);
     }
     println!(
@@ -127,7 +151,7 @@ fn main() -> ExitCode {
     println!("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
     let mut failed = false;
     for path in &paths {
-        let mut row = match measure(|| open(path), repeat, index_threads) {
+        let mut row = match measure(|| open(path, precision, threads), repeat, index_threads) {
             Ok(row) => row,
             Err(error) => {
                 eprintln!("{path}: {error}");
@@ -250,6 +274,25 @@ mod tests {
                 assert_eq!(row.speeds.len(), repeat);
                 assert_eq!(row.reads_ms.len(), repeat);
             }
+        }
+        let file = input(false);
+        for threads in [1, 4] {
+            let row = measure(
+                || {
+                    Playback::open_with_precision(
+                        Media::open(Cursor::new(&file)).unwrap(),
+                        PlaybackOptions::default(),
+                        Precision::Fast,
+                        threads,
+                    )
+                },
+                2,
+                NonZeroUsize::MIN,
+            )
+            .unwrap();
+            assert!(row.seconds > 0.0 && row.index_speed > 0.0);
+            assert_eq!(row.speeds.len(), 2);
+            assert_eq!(row.reads_ms.len(), 2);
         }
     }
 }

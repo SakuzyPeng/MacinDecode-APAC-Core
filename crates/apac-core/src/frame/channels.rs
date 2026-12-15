@@ -870,28 +870,30 @@ impl ScannedPacket {
     pub(crate) fn stream(&self) -> &Arc<()> {
         &self.stream
     }
-    /// Finish the packet from `state` as [`scan_channel_packet`] does, with
-    /// `state` advanced: its report without element reports or channel
-    /// labels, which the scanning thread freed, then the present elements of
-    /// its frames and the elements dequantized to scan it. `Err` returns the
-    /// packet, with `state` unchanged, when it does not complete; scanning it
-    /// in order reports why.
+    /// Finish the packet from `state` (and `hoa_state` for HOA streams) as
+    /// [`scan_channel_packet`] / [`scan_hoa_packet`] does, with state
+    /// advanced: its report without element reports or channel labels, then
+    /// the present elements of its frames and the elements dequantized to scan
+    /// it. `Err` returns the packet, with state unchanged, when it does not
+    /// complete; scanning it in order reports why.
     pub(crate) fn finish(
         self,
         context: &ChannelFrameContext,
         state: &mut DrcState,
+        hoa_state: Option<&mut super::hoa::HoaState>,
     ) -> Result<(ChannelPacketReport, u64, u64), Vec<u8>> {
         let numeric_elements = self.core.numeric_elements;
-        match scan_channel_tail(context, &self.packet, self.core, state) {
+        match scan_channel_tail(context, &self.packet, self.core, state, hoa_state) {
             Some((report, present_elements)) => Ok((report, present_elements, numeric_elements)),
             None => Err(self.packet),
         }
     }
 }
 
-/// The part of [`scan_channel_packet`] that reads only the configuration and
-/// the packet: the heads and cores of a discrete-channel packet and of its
-/// embedded preroll frame. [`scan_channel_tail`] finishes it in packet order.
+/// The part of [`scan_channel_packet`] / [`scan_hoa_packet`] that reads only
+/// the configuration and the packet: the heads and element cores of a packet
+/// and of its embedded preroll frame. [`scan_channel_tail`] finishes it in
+/// packet order.
 struct CoreScan {
     /// Elements whose spectra were dequantized while scanning the cores.
     numeric_elements: u64,
@@ -900,11 +902,13 @@ struct CoreScan {
 }
 struct CoreFrames {
     parser: PausedParser,
-    /// The report so far, without element reports or channel labels.
+    code: u64,
+    /// The report so far, without element reports or channel labels (discrete),
+    /// or retaining carrier `channels_after_bwe2` for HOA until tail finishing.
     report: ChannelPacketReport,
-    /// The embedded preroll frame: its bit range, parser and report.
-    preroll: Option<(usize, usize, PausedParser, ChannelPacketReport)>,
-    /// Present elements in both frames.
+    /// The embedded preroll frame: its bit range, parser, frame type, and report.
+    preroll: Option<(usize, usize, PausedParser, u64, ChannelPacketReport)>,
+    /// Present elements already shed on the scanning thread (discrete only; 0 for HOA).
     present_elements: u64,
 }
 
@@ -922,16 +926,15 @@ fn scan_channel_core(
     }
 }
 
-/// The head and core steps of [`parse_impl`] in scan mode, embedded frame
-/// first. Neither reads the DRC state, so they may run ahead of it.
+/// The head and state-independent core steps of [`parse_impl`] in scan mode,
+/// embedded frame first. Neither reads the DRC or HOA state, so they may run
+/// ahead of it on any thread.
 fn scan_cores(
     context: &ChannelFrameContext,
     packet: &[u8],
     scratch: &mut ScanWorkspace,
 ) -> Result<Option<CoreFrames>, ParseError> {
-    if context.hoa.is_some() {
-        return Ok(None);
-    }
+    let is_hoa = context.hoa.is_some();
     let ControlFlow::Continue((mut parser, mut report, code)) =
         parse_head(context, packet, ParseMode::Scan)?
     else {
@@ -946,38 +949,57 @@ fn scan_cores(
             return Ok(None);
         };
         if inner.report.preroll.is_some()
-            || read_core(
+            || read_core_elements(context, &mut inner, &mut inner_report, scratch)?.is_some()
+        {
+            return Ok(None);
+        }
+        if !is_hoa
+            && finish_core_after_elements(
                 context,
                 &mut inner,
                 &mut inner_report,
                 &mut None,
-                scratch,
                 inner_code,
             )?
             .is_some()
         {
             return Ok(None);
         }
-        preroll = Some((start, end, inner.pause(), inner_report));
+        preroll = Some((start, end, inner.pause(), inner_code, inner_report));
     }
-    if read_core(context, &mut parser, &mut report, &mut None, scratch, code)?.is_some() {
+    if read_core_elements(context, &mut parser, &mut report, scratch)?.is_some() {
         return Ok(None);
     }
-    let mut present_elements = shed(&mut report);
-    if let Some((.., inner_report)) = &mut preroll {
-        present_elements += shed(inner_report);
+    if !is_hoa
+        && finish_core_after_elements(context, &mut parser, &mut report, &mut None, code)?.is_some()
+    {
+        return Ok(None);
     }
+    let present_elements = if is_hoa {
+        report.channel_labels = Vec::new();
+        if let Some((.., inner_report)) = &mut preroll {
+            inner_report.channel_labels = Vec::new();
+        }
+        0
+    } else {
+        let mut present = shed(&mut report);
+        if let Some((.., inner_report)) = &mut preroll {
+            present += shed(inner_report);
+        }
+        present
+    };
     Ok(Some(CoreFrames {
         parser: parser.pause(),
+        code,
         report,
         preroll,
         present_elements,
     }))
 }
 
-/// Free the element reports and channel labels of a scanned frame here, on
-/// the scanning thread, and count its present elements: the tails read
-/// neither, and the fast-access counts need only that number.
+/// Free the element reports and channel labels of a scanned frame, and count
+/// its present elements: the tails read neither, and the fast-access counts
+/// need only that number.
 fn shed(report: &mut ChannelPacketReport) -> u64 {
     let present = report.elements.iter().filter(|e| e.present).count() as u64;
     report.elements = Vec::new();
@@ -986,43 +1008,68 @@ fn shed(report: &mut ChannelPacketReport) -> u64 {
 }
 
 /// Finish `packet`, which [`scan_channel_core`] scanned, continuing `state`
-/// as [`scan_channel_packet`] does: the report, without element reports or
-/// channel labels, and the present elements. `None`, with `state` unchanged,
-/// when the packet does not complete: the caller scans it in order, which
-/// reports why.
+/// (and `hoa_state` for HOA) as [`scan_channel_packet`] / [`scan_hoa_packet`]
+/// does: the report, without element reports or channel labels, and the
+/// present elements. `None`, with state unchanged, when the packet does not
+/// complete: the caller scans it in order, which reports why.
 fn scan_channel_tail(
     context: &ChannelFrameContext,
     packet: &[u8],
     core: CoreScan,
     state: &mut DrcState,
+    hoa_state: Option<&mut super::hoa::HoaState>,
 ) -> Option<(ChannelPacketReport, u64)> {
+    let is_hoa = context.hoa.is_some();
     let CoreFrames {
         parser,
+        code,
         mut report,
         preroll,
-        present_elements,
+        mut present_elements,
     } = core.frames?;
     let mut parser = parser.resume(packet);
     let mut next = state.clone();
-    if let Some((start, end, inner, inner_report)) = preroll {
+    let mut next_hoa = hoa_state.as_deref().cloned();
+    if let Some((start, end, inner, inner_code, mut inner_report)) = preroll {
         let embedded = &packet[start / 8..end / 8];
-        let inner = parse_tail(
-            context,
-            embedded,
-            inner.resume(embedded),
-            inner_report,
-            &mut next,
-        )
-        .ok()?;
+        let mut inner_parser = inner.resume(embedded);
+        if is_hoa {
+            if finish_core_after_elements(
+                context,
+                &mut inner_parser,
+                &mut inner_report,
+                &mut next_hoa,
+                inner_code,
+            )
+            .ok()?
+            .is_some()
+            {
+                return None;
+            }
+            present_elements += shed(&mut inner_report);
+        }
+        let inner = parse_tail(context, embedded, inner_parser, inner_report, &mut next).ok()?;
         if !merge_preroll(&mut parser, &mut report, inner, start, end) {
             return None;
         }
+    }
+    if is_hoa {
+        if finish_core_after_elements(context, &mut parser, &mut report, &mut next_hoa, code)
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+        present_elements += shed(&mut report);
     }
     let report = parse_tail(context, packet, parser, report, &mut next).ok()?;
     if !report.packet_complete {
         return None;
     }
     *state = next;
+    if let (Some(dst), Some(src)) = (hoa_state, next_hoa) {
+        *dst = src;
+    }
     Some((report, present_elements))
 }
 
@@ -1297,6 +1344,20 @@ fn read_core(
     scratch: &mut ScanWorkspace,
     code: u64,
 ) -> Result<Option<String>, ParseError> {
+    if let Some(reason) = read_core_elements(context, parser, result, scratch)? {
+        return Ok(Some(reason));
+    }
+    finish_core_after_elements(context, parser, result, next_hoa, code)
+}
+
+/// State-independent part of [`read_core`]: optional HOA `common_window` and
+/// every transport element (SQ, CAC, TNS, BWE2, or opaque HOA extension).
+fn read_core_elements(
+    context: &ChannelFrameContext,
+    parser: &mut Parser<'_>,
+    result: &mut ChannelPacketReport,
+    scratch: &mut ScanWorkspace,
+) -> Result<Option<String>, ParseError> {
     let common_window = if context.hoa.is_some() {
         let block = parser.take("hoa.common_window", 2)? as u8;
         result.hoa.as_mut().expect("HOA context").common_window = Some(block);
@@ -1350,6 +1411,19 @@ fn read_core(
             element.channels_after_tns.clear();
         }
     }
+    Ok(None)
+}
+
+/// State-dependent tail of [`read_core`]: HOA spatial syntax, restoration and
+/// numeric checks, followed by core byte alignment.
+fn finish_core_after_elements(
+    context: &ChannelFrameContext,
+    parser: &mut Parser<'_>,
+    result: &mut ChannelPacketReport,
+    next_hoa: &mut Option<super::hoa::HoaState>,
+    code: u64,
+) -> Result<Option<String>, ParseError> {
+    let common_window = result.hoa.as_ref().and_then(|h| h.common_window);
     if let Some(shape) = &context.hoa {
         let state = next_hoa.as_mut().expect("HOA state");
         let (effective, frame_configuration) =

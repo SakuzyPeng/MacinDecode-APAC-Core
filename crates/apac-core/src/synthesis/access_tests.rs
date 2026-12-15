@@ -381,25 +381,22 @@ fn scanned_packets_advance_exactly_like_advance() {
 
 #[test]
 fn scans_cross_clones_but_not_unrelated_decoders() {
-    let (mut discrete, mut ordered) = (0, 0);
+    let (mut scannable, mut ordered) = (0, 0);
     for row in ownership_fixtures() {
         let cookie = bytes(&row["cookie"]);
         let first = bytes(&row["first"]);
         let decoder = Decoder::from_cookie(&cookie).unwrap();
         let Some(mut scanner) = decoder.packet_scanner() else {
-            // HOA and composite streams advance only in order.
-            assert!(matches!(
-                decoder.info().kind,
-                StreamKind::Hoa | StreamKind::Composite
-            ));
+            // Composite streams advance only in order.
+            assert_eq!(decoder.info().kind, StreamKind::Composite);
             ordered += 1;
             continue;
         };
         assert!(matches!(
             decoder.info().kind,
-            StreamKind::Stereo | StreamKind::Channels
+            StreamKind::Stereo | StreamKind::Channels | StreamKind::Hoa
         ));
-        discrete += 1;
+        scannable += 1;
         let mut unrelated = Decoder::from_cookie(&cookie).unwrap();
         let error = unrelated
             .advance_scanned(scanner.scan(first.clone()))
@@ -421,7 +418,173 @@ fn scans_cross_clones_but_not_unrelated_decoders() {
         );
         assert_eq!(clone.metadata_sha256(), reference.metadata_sha256());
     }
-    assert_eq!((discrete, ordered), (7, 2));
+    assert_eq!((scannable, ordered), (8, 1));
+}
+
+#[test]
+fn hoa_scanned_packets_advance_exactly_like_advance() {
+    let fixture_docs: &[(&str, &str)] = &[
+        (
+            "hoa-ambient",
+            include_str!("../../../../data/hoa-ambient-state-v1.json"),
+        ),
+        (
+            "hoa-static-ambient",
+            include_str!("../../../../data/hoa-static-ambient-state-v1.json"),
+        ),
+        (
+            "hoa-ambient-counts",
+            include_str!("../../../../data/hoa-ambient-counts-state-v1.json"),
+        ),
+        (
+            "hoa-salient",
+            include_str!("../../../../data/hoa-salient-state-v1.json"),
+        ),
+        (
+            "hoa-salient-counts",
+            include_str!("../../../../data/hoa-salient-counts-state-v1.json"),
+        ),
+        (
+            "hoa-mixed",
+            include_str!("../../../../data/hoa-mixed-state-v1.json"),
+        ),
+        (
+            "hoa-additive",
+            include_str!("../../../../data/hoa-additive-state-v1.json"),
+        ),
+        (
+            "hoa-dynamic",
+            include_str!("../../../../data/hoa-dynamic-state-v1.json"),
+        ),
+        (
+            "hoa-dynamic-domains",
+            include_str!("../../../../data/hoa-dynamic-domains-state-v1.json"),
+        ),
+        (
+            "hoa-remapping",
+            include_str!("../../../../data/hoa-remapping-state-v1.json"),
+        ),
+        (
+            "hoa-source-layout",
+            include_str!("../../../../data/hoa-source-layout-state-v1.json"),
+        ),
+        (
+            "hoa-controls-v1",
+            include_str!("../../../../data/hoa-controls-state-v1.json"),
+        ),
+        (
+            "hoa-controls-v2",
+            include_str!("../../../../data/hoa-controls-state-v2.json"),
+        ),
+        (
+            "hoa-order1",
+            include_str!("../../../../data/hoa-order1-state-v1.json"),
+        ),
+        (
+            "hoa-orders",
+            include_str!("../../../../data/hoa-orders-state-v1.json"),
+        ),
+        (
+            "hoa-expanded-orders",
+            include_str!("../../../../data/hoa-expanded-orders-state-v1.json"),
+        ),
+        (
+            "hoa-component-orders",
+            include_str!("../../../../data/hoa-component-orders-state-v1.json"),
+        ),
+        (
+            "hoa-partial",
+            include_str!("../../../../data/hoa-partial-state-v1.json"),
+        ),
+        (
+            "hoa-partition",
+            include_str!("../../../../data/hoa-partition-state-v1.json"),
+        ),
+        (
+            "hoa-quantization",
+            include_str!("../../../../data/hoa-quantization-state-v1.json"),
+        ),
+        (
+            "hoa-subbands",
+            include_str!("../../../../data/hoa-subbands-state-v1.json"),
+        ),
+        (
+            "hoa-spatial-subbands",
+            include_str!("../../../../data/hoa-spatial-subbands-state-v1.json"),
+        ),
+        (
+            "hoa-transports",
+            include_str!("../../../../data/hoa-transports-state-v1.json"),
+        ),
+        (
+            "hoa-shared",
+            include_str!("../../../../data/hoa-shared-state-v1.json"),
+        ),
+    ];
+
+    let mut tested = 0usize;
+    for &(_name, raw) in fixture_docs {
+        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let entries: Vec<&serde_json::Value> =
+            if let Some(arr) = doc.get("fixtures").and_then(|v| v.as_array()) {
+                arr.iter().collect()
+            } else {
+                vec![&doc]
+            };
+        for fixture in entries {
+            let Some(cookie_hex) = fixture.get("cookie") else {
+                continue;
+            };
+            let cookie = bytes(cookie_hex);
+            let Ok(mut reference) = Decoder::from_cookie(&cookie) else {
+                continue;
+            };
+            if reference.info().kind != StreamKind::Hoa {
+                continue;
+            }
+            let mut decoder = Decoder::from_cookie(&cookie).unwrap();
+            let mut scanner = decoder.clone().packet_scanner().expect("HOA packet_scanner");
+            let mut seq = Vec::new();
+            for key in [
+                "first",
+                "second",
+                "good",
+                "preroll",
+                "refresh",
+                "update",
+                "third",
+                "bad",
+                "corrupt",
+                "late_error",
+                "late_drc_error",
+                "invalid",
+                "truncated",
+            ] {
+                if let Some(val) = fixture.get(key)
+                    && val.is_string()
+                {
+                    seq.push(bytes(val));
+                }
+            }
+            if let Some(arr) = fixture.get("packets").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if v.is_string() {
+                        seq.push(bytes(v));
+                    }
+                }
+            }
+            for pkt in &seq {
+                advance_both(&mut reference, &mut decoder, &mut scanner, pkt);
+            }
+            if let Some(first) = seq.first() {
+                for cut in [0, 1, first.len() / 2, first.len().saturating_sub(1)] {
+                    advance_both(&mut reference, &mut decoder, &mut scanner, &first[..cut]);
+                }
+            }
+            tested += 1;
+        }
+    }
+    assert!(tested >= 30, "expected >= 30 HOA fixtures, got {tested}");
 }
 
 #[test]

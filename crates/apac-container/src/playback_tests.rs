@@ -1087,17 +1087,20 @@ fn parallel_indexing_preserves_the_separate_end_of_table_read() {
     }
 }
 
-/// The thread counts and budgets to compare for `input`. HOA and composite
-/// streams are scanned on the calling thread whatever the count, so one
-/// count and one budget cover them. For the others, budgets of 2 give each
-/// thread one packet and 7 leaves a remainder.
+/// The thread counts and budgets to compare for `input`. Composite streams
+/// are scanned on the calling thread whatever the count, so one count and
+/// one budget cover them. For discrete and HOA streams, budgets of 2 give
+/// each thread one packet and 7 leaves a remainder.
 fn thread_counts(input: &Input) -> (&'static [usize], &'static [u64]) {
-    let discrete = matches!(input.kind, StreamKind::Stereo | StreamKind::Channels);
+    let scannable = matches!(
+        input.kind,
+        StreamKind::Stereo | StreamKind::Channels | StreamKind::Hoa
+    );
     let scanner = open(input, PlaybackOptions::default())
         .decoder()
         .packet_scanner();
-    assert_eq!(scanner.is_some(), discrete, "{}", input.name);
-    if discrete {
+    assert_eq!(scanner.is_some(), scannable, "{}", input.name);
+    if scannable {
         (&THREADS, &[u64::MAX, 7, 2])
     } else {
         (&THREADS[2..], &[u64::MAX])
@@ -1121,17 +1124,14 @@ pub(super) fn index_state<R: Source>(playback: &Playback<R>) -> String {
 
 #[test]
 fn scanned_packets_advance_like_advance_over_every_fixture_stream() {
-    let mut discrete = 0;
+    let mut scannable = 0;
     for stream in streams() {
         let mut reference = Decoder::from_cookie(&stream.cookie).unwrap();
         let Some(mut scanner) = reference.packet_scanner() else {
-            assert!(matches!(
-                stream.kind,
-                StreamKind::Hoa | StreamKind::Composite
-            ));
+            assert_eq!(stream.kind, StreamKind::Composite);
             continue;
         };
-        discrete += 1;
+        scannable += 1;
         let mut decoder = reference.clone();
         for packet in &stream.packets {
             assert_eq!(
@@ -1146,7 +1146,7 @@ fn scanned_packets_advance_like_advance_over_every_fixture_stream() {
             );
         }
     }
-    assert!(discrete > 0);
+    assert!(scannable > 0);
 }
 
 #[test]

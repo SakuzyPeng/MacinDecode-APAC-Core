@@ -673,6 +673,13 @@ fn extensions(
         element.bwe2 = Some(data);
         element.bwe2_complete = true;
     }
+    if evaluate {
+        // Each entry includes space for an optional analysis. Allocate just
+        // the one or two carriers that may travel with a scanned packet.
+        element
+            .channels_after_bwe2
+            .reserve_exact(element.channels.len());
+    }
     for index in 0..element.channels.len() {
         let channel_index = element.channels[index].channel_index;
         let parameters = element
@@ -1401,14 +1408,16 @@ fn read_core_elements(
         extensions(parser, element, scratch, context.sample_rate_hz, evaluate)
             .map_err(|e| element_error(e, element.configuration.element_index))?;
         if !parser.mode.spectra() {
-            for channel in element.channels.drain(..) {
+            // HOA reports can wait in a worker queue until spatial recovery.
+            // Release intermediate buffers as soon as the spectra are ready.
+            for channel in core::mem::take(&mut element.channels) {
                 scratch.quantized.push(channel.quantized);
             }
             element.cac = None;
-            element.tns.clear();
+            element.tns = Vec::new();
             element.bwe2 = None;
-            element.channels_after_cac.clear();
-            element.channels_after_tns.clear();
+            element.channels_after_cac = Vec::new();
+            element.channels_after_tns = Vec::new();
         }
     }
     Ok(None)

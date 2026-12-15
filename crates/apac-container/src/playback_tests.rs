@@ -990,11 +990,7 @@ fn scan_ahead_bounds_payload_bytes_until_each_packet_is_taken() {
     ] {
         let mut media = Media::open(Shared::new(&file)).unwrap();
         let mut decoder = Decoder::from_cookie(&stream.cookie).unwrap();
-        let plan = ScanPlan {
-            scanner: decoder.packet_scanner().unwrap(),
-            workers: 2,
-            packets_per_job: 2,
-        };
+        let plan = ScanPlan::for_workers(&decoder, 2, 8).unwrap();
         let reads = packets.len() as u64 + 1;
         thread::scope(|scope| {
             let mut ahead = ScanAhead::start(scope, plan, media.start(), reads).unwrap();
@@ -1030,6 +1026,57 @@ fn scan_ahead_bounds_payload_bytes_until_each_packet_is_taken() {
 }
 
 #[test]
+fn hoa_scan_ahead_bounds_carriers_including_preroll_and_ready_packets() {
+    use crate::test_streams::hex;
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../data/hoa-expanded-orders-state-v1.json"
+    ))
+    .unwrap();
+    let row = data["fixtures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "tenth")
+        .unwrap();
+    let cookie = hex(&row["cookie"]);
+    let mut decoder = Decoder::from_cookie(&cookie).unwrap();
+    assert_eq!(decoder.hoa().unwrap().transport_channels(), 121);
+    // Even unused carriers must fit if a later packet makes them present.
+    let limit = HOA_SPECTRUM_BYTES / (2 * 121 * 1024 * size_of::<f32>());
+    let count = limit * 3 + 1;
+    let largest = ScanPlan::for_workers(&decoder, usize::MAX, count).unwrap();
+    assert_eq!(largest.workers, limit);
+    assert_eq!(largest.packets_per_job, 1);
+    let plan = ScanPlan::for_workers(&decoder, 2, count).unwrap();
+    assert_eq!(plan.packet_limit, limit);
+    assert!(plan.packets_per_job > 1);
+
+    let mut packets = vec![hex(&row["good"]); count];
+    packets[0] = hex(&row["first"]);
+    let file = caf(&cookie, &packets).unwrap();
+    let mut media = Media::open(Shared::new(&file)).unwrap();
+    let reads = count as u64 + 1;
+    thread::scope(|scope| {
+        let mut ahead = ScanAhead::start(scope, plan, media.start(), reads).unwrap();
+        let mut peak = 0;
+        for taken in 0..count {
+            let (cursor, packet) = ahead.next(&mut media).unwrap().unwrap();
+            let buffered = (reads - ahead.reads) as usize - taken;
+            peak = peak.max(buffered);
+            assert!(buffered <= limit);
+            assert_eq!(ahead.free_packets, limit - buffered + 1);
+            assert_eq!(cursor.packet(), taken as u64 + 1);
+            let info = decoder.advance_scanned(packet).unwrap();
+            assert_eq!(info.frames, if taken == 0 { 1 } else { 2 });
+        }
+        assert_eq!(peak, limit);
+        assert!(ahead.next(&mut media).unwrap().is_none());
+        assert_eq!(ahead.free_packets, limit);
+        assert_eq!(ahead.free_bytes, READ_AHEAD_BYTES);
+    });
+}
+
+#[test]
 fn scan_ahead_waits_for_space_before_reading_the_next_payload() {
     let stream = &streams()[0];
     let source = Shared::new(&stream.file);
@@ -1038,11 +1085,7 @@ fn scan_ahead_waits_for_space_before_reading_the_next_payload() {
     let second = reader.summary().chunks[b"data"].offset + 4 + first as u64;
     let mut media = Media::open(Fenced::new(source, second..second + 1)).unwrap();
     let decoder = Decoder::from_cookie(&stream.cookie).unwrap();
-    let plan = ScanPlan {
-        scanner: decoder.packet_scanner().unwrap(),
-        workers: 2,
-        packets_per_job: 2,
-    };
+    let plan = ScanPlan::for_workers(&decoder, 2, 8).unwrap();
     thread::scope(|scope| {
         let mut ahead = ScanAhead::start(scope, plan, media.start(), u64::MAX).unwrap();
         let budget = first.max(stream.packets[1].len());

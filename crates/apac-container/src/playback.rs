@@ -201,11 +201,14 @@ const JOB_PACKETS: usize = 16;
 const JOBS_PER_THREAD: usize = 2;
 // One shared payload budget, large enough to admit any single container packet.
 const READ_AHEAD_BYTES: usize = apac_core::MAX_PACKET_BUFFER;
+// A small HOA payload can expand to hundreds of KiB of carrier spectra.
+const HOA_SPECTRUM_BYTES: usize = 16 * 1024 * 1024;
 
 struct ScanPlan {
     scanner: PacketScanner,
     workers: usize,
     packets_per_job: usize,
+    packet_limit: usize,
 }
 
 impl ScanPlan {
@@ -221,6 +224,18 @@ impl ScanPlan {
             return None;
         }
         let workers = requested.min(thread::available_parallelism().ok()?.get());
+        Self::for_workers(decoder, workers, packets)
+    }
+
+    fn for_workers(decoder: &Decoder, workers: usize, packets: usize) -> Option<Self> {
+        // Reserve both the current frame and a possible embedded preroll.
+        // Count at least one slot per element, including opaque extensions.
+        let packet_limit = decoder.hoa().map_or(usize::MAX, |hoa| {
+            let slots = hoa.transport_channels().max(hoa.transport_elements().len());
+            HOA_SPECTRUM_BYTES / (2 * slots * size_of::<[f32; 1024]>())
+        });
+        let packets = packets.min(packet_limit);
+        let workers = workers.min(packets);
         if workers < 2 {
             return None;
         }
@@ -228,6 +243,7 @@ impl ScanPlan {
             scanner: decoder.packet_scanner()?,
             workers,
             packets_per_job: (packets / workers / JOBS_PER_THREAD).clamp(1, JOB_PACKETS),
+            packet_limit,
         })
     }
 }
@@ -259,6 +275,9 @@ struct ScanAhead<'scope> {
     /// Shared by queued jobs, workers and ready results. Credits return as
     /// the calling thread takes each packet in order.
     free_bytes: usize,
+    /// Packet credits also cover the job taken from `jobs` before receiving
+    /// its results and the packets waiting in `ready`.
+    free_packets: usize,
     /// Reads left in the caller's budget.
     reads: u64,
     /// The read that stopped reading ahead: `Ok` at the end of the packet
@@ -317,6 +336,7 @@ impl<'scope> ScanAhead<'scope> {
             read,
             pending: None,
             free_bytes: READ_AHEAD_BYTES,
+            free_packets: plan.packet_limit,
             reads,
             stop: None,
         })
@@ -352,14 +372,16 @@ impl<'scope> ScanAhead<'scope> {
     fn fill<R: Source>(&mut self, media: &mut Media<R>) {
         while self.stop.is_none()
             && self.reads > 0
+            && self.free_packets > 0
             && self.jobs.len() < self.threads.len() * JOBS_PER_THREAD
             && self
                 .pending
                 .is_none_or(|range| range.bytes <= self.free_bytes)
         {
-            let mut packets = Vec::with_capacity(self.job);
-            let mut cursors = Vec::with_capacity(self.job);
-            while self.reads > 0 && packets.len() < self.job {
+            let count = self.job.min(self.free_packets);
+            let mut packets = Vec::with_capacity(count);
+            let mut cursors = Vec::with_capacity(count);
+            while self.reads > 0 && packets.len() < count {
                 let Some(packet) = self.read_next(media) else {
                     break;
                 };
@@ -372,6 +394,7 @@ impl<'scope> ScanAhead<'scope> {
             if packets.is_empty() {
                 break;
             }
+            self.free_packets -= packets.len();
             let turn = self.turn;
             self.turn = (turn + 1) % self.threads.len();
             if self.threads[turn].jobs.send(packets).is_err() {
@@ -402,6 +425,7 @@ impl<'scope> ScanAhead<'scope> {
         }
         if let Some((cursor, packet)) = self.ready.pop_front() {
             self.free_bytes += cursor.bytes;
+            self.free_packets += 1;
             return Ok(Some((cursor.next, packet)));
         }
         match self.stop.take() {

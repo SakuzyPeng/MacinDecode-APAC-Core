@@ -822,10 +822,10 @@ pub fn scan_hoa_packet(
     Ok(report)
 }
 
-/// Scans discrete-channel packets ahead of the stream state, on any thread:
-/// the part of [`Decoder::advance`] that reads only the packet and the
-/// configuration. [`Decoder::advance_scanned`] finishes each scan in packet
-/// order.
+/// Scans discrete-channel and single-ASC HOA packets on any thread. It runs
+/// the part of [`Decoder::advance`] that reads only the packet and configuration.
+/// [`Decoder::advance_scanned`] finishes each scan in packet order, including
+/// HOA spatial recovery and DRC history updates.
 ///
 /// [`Decoder::packet_scanner`] creates it. Each clone has its own working
 /// buffers; give each thread one.
@@ -855,6 +855,9 @@ impl PacketScanner {
     }
     /// Scan one outer packet, keeping its bytes for
     /// [`Decoder::advance_scanned`](crate::Decoder::advance_scanned).
+    /// When queueing HOA scans, allow space for 1024 `f32` values per present
+    /// carrier in both the current frame and any embedded preroll frame,
+    /// in addition to the packet bytes and parsing reports.
     pub fn scan(&mut self, packet: Vec<u8>) -> ScannedPacket {
         let core = scan_channel_core(&self.context, &packet, &mut self.scratch);
         ScannedPacket {

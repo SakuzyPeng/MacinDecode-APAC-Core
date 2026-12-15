@@ -18,9 +18,9 @@
 //! default; `0` = auto up to 8).
 //! `--index` builds the whole seek index before seeking; `--background`
 //! builds it on a second thread with an `Indexer` while decoding, merging
-//! its batches between reads. `--index-threads N` lets either scan stereo,
-//! mono and multichannel streams on N threads (`extend_index_parallel`,
-//! `run_parallel`); the index and the output stay the same.
+//! its batches between reads. `--index-threads N` lets either scan discrete
+//! channels and single-ASC HOA carriers on up to N workers
+//! (`extend_index_parallel`, `run_parallel`). The index and output stay the same.
 //! `--index-file PATH` loads a saved index from PATH before seeking, when
 //! there is one that fits this input and build (`Indexer::load_index`),
 //! and saves the index there at the end when it was built or extended

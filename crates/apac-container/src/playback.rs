@@ -1,8 +1,8 @@
 //! Seekable decoding for playback over a [`Media`] input: frame-exact seeks
 //! that replay a bounded number of packets from decoder checkpoints, with
 //! an [`Indexer`] that builds the checkpoints on another thread. Indexing can
-//! scan discrete-channel packets on several threads, and a discrete-channel
-//! index can be saved and loaded again for the same input.
+//! scan discrete-channel and single-ASC HOA packets on several threads.
+//! Discrete-channel indexes can be saved and loaded again for the same input.
 use crate::{
     Error, Media, PacketCursor, Precision, ReadError, ReaderBackend, ReaderDecoder, Source,
     fast_pipeline::{MediaPipeline, MediaPipelineError, MediaPreparedItem, worker_limit},
@@ -491,8 +491,8 @@ impl PlaybackPipeline {
 /// To index while playing, scan on another thread with an [`Indexer`]
 /// ([`Playback::indexer`]) and merge its batches with
 /// [`Playback::merge_index`]. [`Playback::extend_index_parallel`] and
-/// [`Indexer::run_parallel`] scan stereo, mono and multichannel streams on
-/// several threads during the call, with the same result.
+/// [`Indexer::run_parallel`] scan discrete-channel and single-ASC HOA streams
+/// on several threads during the call, with the same result.
 ///
 /// A packet that fails to decode stops reading where it is: the error names
 /// the packet, the position does not move and a retry fails the same way.
@@ -928,15 +928,18 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
     pub fn extend_index(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
         self.extend_index_parallel(max_packets, NonZeroUsize::MIN)
     }
-    /// [`Playback::extend_index`] with up to `threads` threads scanning
-    /// stereo, mono and multichannel packets ahead of the index, for the
-    /// duration of the call. This thread reads the packets and advances the
-    /// index over them in order, so the checkpoints, counts, result and any
-    /// error equal those of `extend_index`; packets after a failing one may
-    /// have been read. The workers and queues share a 16 MiB budget for
-    /// packet payloads. Available parallelism and the remaining packets
-    /// limit the worker count. This thread scans HOA and composite streams
-    /// and handles calls with fewer than two usable workers.
+    /// [`Playback::extend_index`] with up to `threads` workers scanning
+    /// discrete-channel packets or single-ASC HOA carriers during the call.
+    /// The calling thread reads packets, completes HOA spatial recovery
+    /// and advances the index in order. Checkpoints, counts, results and
+    /// errors match `extend_index`. The caller may have read past a failing packet.
+    ///
+    /// Workers and queues share a 16 MiB payload budget. A separate 16 MiB
+    /// budget for HOA carrier spectra reserves space for both the current
+    /// frame and a possible embedded preroll. These budgets exclude parsing
+    /// reports, workspaces and checkpoints. Available parallelism, remaining
+    /// packets and HOA spectrum capacity limit the worker count. Composite
+    /// streams and calls with fewer than two usable workers run on the caller.
     pub fn extend_index_parallel(
         &mut self,
         max_packets: u64,
@@ -1195,7 +1198,7 @@ impl InputDigest {
 /// A packet that fails stops the indexer there, as in
 /// [`Playback::extend_index`]: the error names the packet and the
 /// checkpoints before it can still be taken. [`Indexer::run_parallel`] scans
-/// stereo, mono and multichannel packets on several threads.
+/// discrete-channel and single-ASC HOA packets on several threads.
 pub struct Indexer<S> {
     playback: u64,
     media: Media<S>,
@@ -1219,10 +1222,10 @@ impl<S: Source> Indexer<S> {
     pub fn run(&mut self, max_packets: u64) -> Result<bool, ReadError<Error>> {
         self.run_parallel(max_packets, NonZeroUsize::MIN)
     }
-    /// [`Indexer::run`] with up to `threads` threads scanning stereo, mono
-    /// and multichannel packets ahead, for the duration of the call, as
-    /// [`Playback::extend_index_parallel`] does: the batch, counts, result and
-    /// any error equal those of `run`.
+    /// [`Indexer::run`] with up to `threads` workers scanning discrete-channel
+    /// packets or single-ASC HOA carriers. The worker and buffer limits of
+    /// [`Playback::extend_index_parallel`] apply for the duration of the call.
+    /// The batch, counts, result and any error match `run`.
     pub fn run_parallel(
         &mut self,
         max_packets: u64,

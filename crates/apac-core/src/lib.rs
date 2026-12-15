@@ -9,9 +9,9 @@
 //! - **Decoding** (crate root): parse a cookie once into a [`Config`], build a
 //!   [`Decoder`] and decode packets into interleaved `f32` PCM, 1024 frames
 //!   per packet. [`Decoder::advance`] moves the state without synthesis for
-//!   fast access; for discrete-channel streams, a [`PacketScanner`] runs the
-//!   state-independent part of it on any thread and
-//!   [`Decoder::advance_scanned`] finishes it in packet order;
+//!   fast access. For discrete-channel and single-ASC HOA streams, a
+//!   [`PacketScanner`] runs the state-independent part on any thread and
+//!   [`Decoder::advance_scanned`] finishes it in packet order.
 //!   [`Decoder::checkpoint`] and [`Decoder::restore`] save and
 //!   return to the state between packets for seeking, and
 //!   [`Decoder::save_checkpoints`] and [`Decoder::load_checkpoints`] keep

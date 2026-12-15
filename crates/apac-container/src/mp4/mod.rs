@@ -476,6 +476,13 @@ impl<R: Source> Mp4Reader<R> {
     fn read_packet(&mut self) -> Result<Option<Packet>> {
         let index = self.index.next;
         if let Some((offset, size)) = self.index.next(&mut self.file, self.structure.bytes)? {
+            if self.expected.is_some() && size > self.track.max_packet_bytes {
+                return Err(invalid(
+                    b"mdat",
+                    offset,
+                    "sample size exceeds validated maximum",
+                ));
+            }
             let mut raw = vec![0; size as usize];
             read(&mut self.file, b"mdat", offset, &mut raw)?;
             self.audio_hash.update(&raw);

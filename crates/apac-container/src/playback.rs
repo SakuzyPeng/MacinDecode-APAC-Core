@@ -5,7 +5,7 @@
 //! index can be saved and loaded again for the same input.
 use crate::{
     Error, Media, PacketCursor, Precision, ReadError, ReaderBackend, ReaderDecoder, Source,
-    fast_pipeline::{MediaPipeline, MediaPipelineError, MediaPreparedItem},
+    fast_pipeline::{MediaPipeline, MediaPipelineError, MediaPreparedItem, worker_limit},
     hoa_pipeline::HoaMediaPipeline,
     media::PacketRange,
     reader_decoder::BackendMut,
@@ -437,7 +437,10 @@ impl PlaybackPipeline {
             p.resync(planner);
         }
     }
-    fn next<R: Source>(&mut self, media: &mut Media<R>) -> Result<MediaPreparedItem, MediaPipelineError> {
+    fn next<R: Source>(
+        &mut self,
+        media: &mut Media<R>,
+    ) -> Result<MediaPreparedItem, MediaPipelineError> {
         match self {
             Self::Discrete(p) => p.next(media),
             Self::Hoa(p) => p.next(media),
@@ -516,10 +519,9 @@ impl<R: Source> Playback<R> {
         Self::open_backend(media, options, Precision::Frozen, 1, Decoder::new)
     }
     /// Like [`Playback::open_with`], selecting numerical [`Precision`] and
-    /// worker thread count for fast discrete-channel streaming (`threads == 0`
-    /// picks an automatic worker count up to 8; `threads == 1` decodes on the
-    /// calling thread with no background threads; non-discrete streams
-    /// automatically fall back to [`Precision::Frozen`]).
+    /// worker limit for discrete channels and single-ASC HOA. Zero selects
+    /// up to eight workers. One runs on the calling thread. Composite streams
+    /// use [`Precision::Frozen`].
     ///
     /// Available parallelism and the remaining packet batches limit the
     /// worker count. With fewer than two usable workers, decoding stays on
@@ -584,10 +586,8 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
         let priming = track.table.priming_frames as u64;
         let end = priming + track.table.valid_frames as u64;
         let resolved_threads = if decoder.fast().is_some() && threads != 1 {
-            let requested = if threads == 0 { 8 } else { threads };
-            let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
             let first = (priming / 1024).saturating_sub(1);
-            MediaPipeline::workers_for(requested.min(cpus), end.div_ceil(1024) - first)
+            MediaPipeline::workers_for(worker_limit(threads), end.div_ceil(1024) - first)
         } else {
             1
         };
@@ -623,7 +623,7 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
     pub fn precision(&self) -> Precision {
         self.precision
     }
-    /// Whether the fast Float32 discrete-channel decoder is active for this stream.
+    /// Whether fast Float32 decoding is active for this stream.
     pub fn fast_active(&self) -> bool {
         self.decoder.fast().is_some()
     }

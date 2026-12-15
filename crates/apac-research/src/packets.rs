@@ -260,6 +260,7 @@ pub struct PacketBundle {
     raw_total: u64,
     window_start: u64,
     window_end: u64,
+    max_packet_bytes: usize,
     index_hash: Sha256,
     data_hash: Sha256,
     verified_index_hash: Option<Vec<u8>>,
@@ -423,11 +424,14 @@ impl PacketBundle {
             raw_total,
             window_start: 0,
             window_end: 0,
+            max_packet_bytes: 0,
             index_hash: Sha256::new(),
             data_hash: Sha256::new(),
             verified_index_hash: None,
         };
-        while bundle.next_packet()?.is_some() {}
+        while let Some((_, payload)) = bundle.next_packet()? {
+            bundle.max_packet_bytes = bundle.max_packet_bytes.max(payload.len());
+        }
         bundle.verified_index_hash = Some(bundle.index_hash.clone().finalize().to_vec());
         let first = bundle
             .first
@@ -589,6 +593,9 @@ impl PacketBundle {
         if end_byte > self.manifest.packet_data_bytes {
             return Err(invalid("packet extends beyond data file"));
         }
+        if self.verified_index_hash.is_some() && record.bytes as usize > self.max_packet_bytes {
+            return Err(invalid("packet size exceeds validated maximum"));
+        }
         let mut bytes = vec![0; record.bytes as usize];
         self.data.read_exact(&mut bytes)?;
         if sha256(&bytes) != record.sha256 {
@@ -718,6 +725,9 @@ impl PacketSource for PacketBundle {
     }
     fn supports_fast_access(&self) -> bool {
         false
+    }
+    fn max_packet_bytes(&self) -> usize {
+        self.max_packet_bytes
     }
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         PacketBundle::next_packet(self)?

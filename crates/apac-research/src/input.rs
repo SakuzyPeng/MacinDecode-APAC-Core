@@ -179,6 +179,9 @@ impl PacketSource for Input {
     fn supports_fast_access(&self) -> bool {
         dispatch!(self, v => PacketSource::supports_fast_access(&**v), v.supports_fast_access())
     }
+    fn max_packet_bytes(&self) -> usize {
+        dispatch!(self, v => v.max_packet_bytes(), v.max_packet_bytes())
+    }
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         dispatch_mut!(self, v => PacketSource::next_packet(&mut **v), Ok(PacketSource::next_packet(v)?))
     }

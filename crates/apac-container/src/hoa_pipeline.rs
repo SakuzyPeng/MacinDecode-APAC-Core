@@ -12,8 +12,11 @@
 //! commit the validated `HoaState`/`DrcState` via
 //! [`apac_core::FastDecoder::finish_prepared`].
 use crate::{
-    Media, Packet, PacketCursor, PacketSource, Range, Source,
-    fast_pipeline::{MediaPipelineError, MediaPreparedItem, PipelineEvent, PreparedItem},
+    Media, PacketCursor, PacketSource, Range, Source,
+    fast_pipeline::{
+        MAX_IN_FLIGHT_BYTES, MEDIA_BATCH_PACKETS as HOA_BATCH_PACKETS, MediaPipelineError,
+        MediaPreparedItem, PipelineEvent, PreparedItem, SourceEnd, read_batch,
+    },
     media::PacketRange,
 };
 use apac_core::{
@@ -27,8 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HOA_BATCH_PACKETS: usize = 4;
-const MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOCAL_CARRIER_POOL: usize = 4;
 
 enum HoaWork<Meta> {
@@ -81,10 +82,6 @@ struct HoaPipelineCore<Meta: Send + 'static> {
     stage1_ready: BTreeMap<u64, VecDeque<(Meta, usize, Duration, PreparedHoaCarriers)>>,
     stage3_ready: BTreeMap<u64, Vec<EmittedItem<Meta>>>,
     emit_ready: VecDeque<EmittedItem<Meta>>,
-    /// Set after planning a `Sequential` packet (embedded preroll or error):
-    /// holds subsequent Stage-1 packets until the caller finishes the
-    /// sequential packet and resyncs the planner via [`Self::resync`].
-    halted: bool,
     worker_failed: bool,
 }
 
@@ -94,8 +91,8 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
         planner: FastHoaPlanner,
         workers: usize,
         thread_prefix: &'static str,
-    ) -> Option<Self> {
-        let workers = workers.max(1);
+    ) -> Option<Box<Self>> {
+        debug_assert!(workers >= 2);
         let (done_tx, done_rx) = mpsc::channel::<HoaDone<Meta>>();
         let mut job_txs = Vec::with_capacity(workers);
         let mut rec_txs = Vec::with_capacity(workers);
@@ -169,7 +166,7 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
         }
         drop(done_tx);
 
-        Some(Self {
+        Some(Box::new(Self {
             workers,
             job_txs,
             done_rx,
@@ -187,9 +184,8 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
             stage1_ready: BTreeMap::new(),
             stage3_ready: BTreeMap::new(),
             emit_ready: VecDeque::new(),
-            halted: false,
             worker_failed: false,
-        })
+        }))
     }
 
     fn recycle(&self, worker_id: usize, buf: Vec<f32>) {
@@ -202,7 +198,6 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
 
     fn resync(&mut self, planner: FastHoaPlanner) {
         self.planner = planner;
-        self.halted = false;
         self.advance_planning();
     }
 
@@ -214,23 +209,29 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
     }
 
     fn can_submit_more(&self) -> bool {
-        !self.halted
+        !self.planner.needs_resync()
             && !self.worker_failed
             && self.in_flight_batches() < self.workers * 2
-            && (self.in_flight_batches() == 0 && self.emit_ready.is_empty() || self.free_bytes > 0)
+            && self.free_bytes > 0
     }
 
     fn submit_carriers(&mut self, items: Vec<(Meta, usize, Vec<u8>)>, batch_bytes: usize) -> bool {
+        if batch_bytes > self.free_bytes {
+            return false;
+        }
         let seq = self.next_submit_seq;
         self.next_submit_seq += 1;
         let w = self.turn % self.workers;
         self.turn = self.turn.wrapping_add(1);
-        if self.job_txs[w].send(HoaWork::Carriers { seq, items }).is_err() {
+        if self.job_txs[w]
+            .send(HoaWork::Carriers { seq, items })
+            .is_err()
+        {
             self.worker_failed = true;
             return false;
         }
         self.in_flight_stage1 += 1;
-        self.free_bytes = self.free_bytes.saturating_sub(batch_bytes);
+        self.free_bytes -= batch_bytes;
         true
     }
 
@@ -248,14 +249,16 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
                 self.in_flight_stage3 = self.in_flight_stage3.saturating_sub(1);
                 let emitted = items
                     .into_iter()
-                    .map(|(meta, payload_bytes, prepare_time, prepared)| EmittedItem {
-                        meta,
-                        payload_bytes,
-                        prepare_time,
-                        prepared,
-                        worker_id,
-                        needs_resync: false,
-                    })
+                    .map(
+                        |(meta, payload_bytes, prepare_time, prepared)| EmittedItem {
+                            meta,
+                            payload_bytes,
+                            prepare_time,
+                            prepared,
+                            worker_id,
+                            needs_resync: false,
+                        },
+                    )
                     .collect();
                 self.stage3_ready.insert(seq, emitted);
             }
@@ -269,7 +272,9 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
     }
 
     fn advance_planning(&mut self) {
-        while !self.halted && !self.worker_failed {
+        // Keep subsequent carriers until the caller has committed the
+        // sequential packet and supplied its new HOA and DRC history.
+        while !self.planner.needs_resync() && !self.worker_failed {
             let Some(mut batch) = self.stage1_ready.remove(&self.next_plan_seq) else {
                 break;
             };
@@ -289,7 +294,6 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
                             worker_id: usize::MAX,
                             needs_resync: true,
                         });
-                        self.halted = true;
                         break;
                     }
                     Err(_) => {
@@ -340,7 +344,7 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
             self.emit_ready.extend(batch);
         }
         let item = self.emit_ready.pop_front()?;
-        self.free_bytes = (self.free_bytes + item.payload_bytes).min(MAX_IN_FLIGHT_BYTES);
+        self.free_bytes += item.payload_bytes;
         Some(item)
     }
 
@@ -348,7 +352,8 @@ impl<Meta: Send + 'static> HoaPipelineCore<Meta> {
         !self.emit_ready.is_empty()
             || !self.stage3_ready.is_empty()
             || self.in_flight_stage3 > 0
-            || (!self.halted && (!self.stage1_ready.is_empty() || self.in_flight_stage1 > 0))
+            || (!self.planner.needs_resync()
+                && (!self.stage1_ready.is_empty() || self.in_flight_stage1 > 0))
     }
 
     fn step_receive(&mut self) -> Option<EmittedItem<Meta>> {
@@ -383,15 +388,9 @@ impl<Meta: Send + 'static> Drop for HoaPipelineCore<Meta> {
     }
 }
 
-enum SourceEnd<E> {
-    RangeEnd,
-    Eof,
-    Error(E),
-}
-
 /// Two-stage parallel HOA pipeline for [`crate::Reader`].
 pub(crate) struct HoaFastPipeline<E> {
-    core: HoaPipelineCore<(u64, u64)>,
+    core: Box<HoaPipelineCore<(u64, u64)>>,
     source_end: Option<SourceEnd<E>>,
 }
 
@@ -433,43 +432,18 @@ impl<E> HoaFastPipeline<E> {
         self.core.advance_planning();
 
         while self.source_end.is_none() && self.core.can_submit_more() {
-            let mut batch_items = Vec::with_capacity(HOA_BATCH_PACKETS);
-            let mut batch_bytes = 0usize;
-            for _ in 0..HOA_BATCH_PACKETS {
-                let timer = Instant::now();
-                let next = source.next_packet();
-                *read_time += timer.elapsed();
-                match next {
-                    Ok(Some(Packet {
-                        index,
-                        raw_frame,
-                        bytes,
-                    })) => {
-                        if !range.drain_to_eof && raw_frame >= range.raw_end {
-                            self.source_end = Some(SourceEnd::RangeEnd);
-                            break;
-                        }
-                        let len = bytes.len();
-                        batch_bytes += len;
-                        batch_items.push(((index, raw_frame), len, bytes));
-                        if batch_bytes >= self.core.free_bytes {
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        self.source_end = Some(SourceEnd::Eof);
-                        break;
-                    }
-                    Err(err) => {
-                        self.source_end = Some(SourceEnd::Error(err));
-                        break;
-                    }
-                }
-            }
-            if batch_items.is_empty() {
+            let batch = read_batch(
+                source,
+                range,
+                read_time,
+                &mut self.source_end,
+                HOA_BATCH_PACKETS,
+                self.core.free_bytes,
+            );
+            if batch.items.is_empty() {
                 break;
             }
-            if !self.core.submit_carriers(batch_items, batch_bytes) {
+            if !self.core.submit_carriers(batch.items, batch.bytes) {
                 return PipelineEvent::WorkerFailed;
             }
             self.core.drain_done();
@@ -502,7 +476,7 @@ impl<E> HoaFastPipeline<E> {
 /// Two-stage parallel HOA pipeline for [`crate::Playback`] over stateless
 /// [`Media`] cursors.
 pub(crate) struct HoaMediaPipeline {
-    core: HoaPipelineCore<(u64, PacketCursor)>,
+    core: Box<HoaPipelineCore<(u64, PacketCursor)>>,
     read_cursor: PacketCursor,
     pending: Option<(PacketRange, PacketCursor)>,
     end_packet: u64,
@@ -544,10 +518,9 @@ impl HoaMediaPipeline {
 
         while self.source_end.is_none()
             && self.core.can_submit_more()
-            && self.pending.is_none_or(|(range, _)| {
-                (self.core.in_flight_batches() == 0 && self.core.emit_ready.is_empty())
-                    || range.bytes <= self.core.free_bytes
-            })
+            && self
+                .pending
+                .is_none_or(|(range, _)| range.bytes <= self.core.free_bytes)
         {
             let mut batch_items = Vec::with_capacity(HOA_BATCH_PACKETS);
             let mut batch_bytes = 0usize;
@@ -573,10 +546,7 @@ impl HoaMediaPipeline {
                     }
                 };
 
-                let has_in_flight = self.core.in_flight_batches() > 0
-                    || !self.core.emit_ready.is_empty()
-                    || !batch_items.is_empty();
-                if has_in_flight && batch_bytes + range.bytes > self.core.free_bytes {
+                if batch_bytes + range.bytes > self.core.free_bytes {
                     self.pending = Some((range, next_cursor));
                     break;
                 }
@@ -620,5 +590,94 @@ impl HoaMediaPipeline {
             .source_end
             .take()
             .unwrap_or(MediaPipelineError::WorkerFailed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CafReader, Mp4Reader,
+        test_streams::{LAYOUTS, caf, hex, mp4},
+    };
+    use apac_core::FastDecoder;
+    use std::io::Cursor;
+
+    fn check_budget<S: PacketSource>(mut source: S, packets: &[Vec<u8>])
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let mut decoder = FastDecoder::new(source.config()).unwrap();
+        let mut reference = decoder.clone();
+        let mut pcm = vec![0.; 1024 * decoder.info().channel_count as usize];
+        let mut expected = pcm.clone();
+        let mut read_time = Duration::ZERO;
+        let range = source.range(None, u64::MAX).unwrap();
+        let largest = packets.iter().map(Vec::len).max().unwrap();
+        assert_eq!(source.max_packet_bytes(), largest);
+        for budget in [largest, largest + packets[0].len(), largest * 4] {
+            let mut pipeline =
+                HoaFastPipeline::start(decoder.worker(), decoder.hoa_planner().unwrap(), 2)
+                    .unwrap();
+            pipeline.core.free_bytes = budget;
+            for (taken, bytes) in packets.iter().enumerate() {
+                let PipelineEvent::Packet(item) = pipeline.next(&mut source, range, &mut read_time)
+                else {
+                    panic!("missing packet {taken}");
+                };
+                assert_eq!(item.index, taken as u64);
+                let loaded = source.consumed_packets() as usize;
+                let buffered = packets[taken..loaded].iter().map(Vec::len).sum::<usize>();
+                assert!(buffered <= budget);
+                assert_eq!(pipeline.core.free_bytes, budget - buffered + bytes.len());
+                let (_, recycled) = decoder.finish_prepared(item.prepared, &mut pcm).unwrap();
+                pipeline.recycle(item.worker_id, recycled);
+                if item.needs_resync {
+                    pipeline.resync(decoder.hoa_planner().unwrap());
+                }
+                reference.decode(bytes, &mut expected).unwrap();
+                assert!(
+                    pcm.iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+                assert_eq!(
+                    decoder.scanner().metadata_state().hoa,
+                    reference.scanner().metadata_state().hoa
+                );
+            }
+            assert!(matches!(
+                pipeline.next(&mut source, range, &mut read_time),
+                PipelineEvent::Eof
+            ));
+            assert_eq!(pipeline.core.free_bytes, budget);
+            source.rewind().unwrap();
+            decoder.reset();
+            reference.reset();
+        }
+    }
+
+    #[test]
+    fn reader_reserves_before_reading_and_resumes_after_preroll_in_a_partial_batch() {
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/hoa-additive-state-v1.json")).unwrap();
+        let row = &data["fixtures"][0];
+        let cookie = hex(&row["cookie"]);
+        let packets = [
+            "first",
+            "embedded_good",
+            "next",
+            "embedded_good",
+            "embedded_good",
+            "next",
+            "first",
+            "next",
+            "next",
+        ]
+        .map(|name| hex(&row[name]));
+        let caf = caf(&cookie, &packets).unwrap();
+        let mp4 = mp4(&cookie, &packets, LAYOUTS[0]).unwrap();
+        check_budget(CafReader::new(Cursor::new(caf)).unwrap(), &packets);
+        check_budget(Mp4Reader::new(Cursor::new(mp4)).unwrap(), &packets);
     }
 }

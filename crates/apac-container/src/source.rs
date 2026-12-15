@@ -24,6 +24,12 @@ pub trait PacketSource {
     /// Whether the source holds the whole stream, so a prefix may be scanned
     /// with state-only access.
     fn supports_fast_access(&self) -> bool;
+    /// Upper bound in bytes on the next packet payload. The parallel reader
+    /// reserves this much space before reading. Sources that know a tighter
+    /// bound can allow more read-ahead without buffering a second copy.
+    fn max_packet_bytes(&self) -> usize {
+        apac_core::MAX_PACKET_BUFFER
+    }
     /// The next packet of the current pass, or `None` at its end (after the
     /// pass was verified).
     fn next_packet(&mut self) -> Result<Option<Packet>, Self::Error>;
@@ -63,6 +69,9 @@ macro_rules! container_source {
             }
             fn supports_fast_access(&self) -> bool {
                 true
+            }
+            fn max_packet_bytes(&self) -> usize {
+                self.track().max_packet_bytes as usize
             }
             fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
                 $reader::next_packet(self)

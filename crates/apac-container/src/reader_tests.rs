@@ -166,6 +166,9 @@ impl<S: PacketSource> PacketSource for Probe<S> {
     fn supports_fast_access(&self) -> bool {
         self.fast && self.inner.supports_fast_access()
     }
+    fn max_packet_bytes(&self) -> usize {
+        self.inner.max_packet_bytes()
+    }
     fn next_packet(&mut self) -> Result<Option<Packet>, S::Error> {
         if self
             .read_error
@@ -624,8 +627,13 @@ fn fast_precision_reader_matches_frozen_across_streams_threads_and_seeks() {
                     .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
                     .fold(0.0f32, f32::max);
                 if fast_eligible {
+                    let tolerance = if stream.kind == StreamKind::Hoa {
+                        1e-4
+                    } else {
+                        1e-5
+                    };
                     assert!(
-                        max_err < 1e-4,
+                        max_err < tolerance,
                         "{} {access:?} threads={threads} max_err={max_err}",
                         stream.name
                     );
@@ -686,6 +694,39 @@ fn fast_precision_reader_matches_frozen_across_streams_threads_and_seeks() {
 }
 
 #[test]
+fn fast_reader_limits_explicit_workers_to_cpus_and_remaining_batches() {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let streams = streams();
+    for (kind, batch) in [(StreamKind::Channels, 8), (StreamKind::Hoa, 4)] {
+        let stream = streams.iter().find(|s| s.kind == kind).unwrap();
+        let packets = vec![stream.packets[0].clone(); 17];
+        let file = caf(&stream.cookie, &packets).unwrap();
+        let mut reader = Reader::open_with_precision(
+            CafReader::new(Shared::new(&file)).unwrap(),
+            None,
+            None,
+            Access::Fast,
+            Precision::Fast,
+            usize::MAX,
+        )
+        .unwrap();
+        let workers = cpus.min(packets.len().div_ceil(batch));
+        assert_eq!(reader.fast_threads(), workers);
+        let mut pcm = vec![0.; reader.samples.len()];
+        assert!(reader.read(&mut pcm).unwrap() > 0);
+        assert_eq!(reader.pipeline.is_some(), workers > 1);
+        reader.seek(16 * 1024).unwrap();
+        assert_eq!(reader.fast_threads(), 1);
+        assert!(reader.read(&mut pcm).unwrap() > 0);
+        assert!(reader.pipeline.is_none());
+        reader.seek(0).unwrap();
+        assert_eq!(reader.fast_threads(), workers);
+        assert!(reader.read(&mut pcm).unwrap() > 0);
+        reader.finish().unwrap();
+    }
+}
+
+#[test]
 fn prefetched_source_errors_survive_finish_and_seek() {
     let stream = &streams()[0];
     let error = Error::new("test source", "one-shot read error");
@@ -695,6 +736,8 @@ fn prefetched_source_errors_survive_finish_and_seek() {
         let mut r =
             Reader::open_with_precision(source, None, None, Access::Sequential, Precision::Fast, 2)
                 .unwrap();
+        // Exercise the parallel error path even for a one-batch fixture or a single CPU.
+        r.fast_threads = 2;
         let mut pcm = vec![0.0; 1024 * r.decoder().info().channel_count as usize];
         assert!(r.read(&mut pcm).unwrap() > 0);
         assert!(r.source().read_error.is_none());

@@ -2,13 +2,16 @@
 //! priming and range cropping, sequential or fast (state-only prefix) access.
 use crate::{
     Packet, PacketSource, Range, ReaderBackend, ReaderDecoder,
-    fast_pipeline::{FastPipeline, PipelineEvent, PreparedItem},
+    fast_pipeline::{
+        BATCH_PACKETS, FastPipeline, MEDIA_BATCH_PACKETS, PipelineEvent, PreparedItem,
+        worker_limit, workers_for,
+    },
     hoa_pipeline::HoaFastPipeline,
     reader_decoder::BackendMut,
 };
 use apac_core::{Decoder, FastDecoder, FastHoaPlanner, Precision, StreamKind, error::DecodeError};
 use std::{
-    fmt, thread,
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -210,6 +213,7 @@ pub struct Reader<S: PacketSource, D = Decoder> {
     source: S,
     decoder: D,
     precision: Precision,
+    fast_thread_limit: usize,
     fast_threads: usize,
     pipeline: Option<ReaderPipeline<S::Error>>,
     access: Access,
@@ -240,9 +244,10 @@ impl<S: PacketSource> Reader<S> {
         )
     }
     /// Like [`Reader::open`], selecting numerical [`Precision`] and worker
-    /// thread count for fast discrete-channel decoding (`threads == 0` picks
-    /// an automatic worker count; `threads == 1` decodes on the calling thread;
-    /// non-discrete streams automatically fall back to [`Precision::Frozen`]).
+    /// limit for discrete channels and single-ASC HOA. Zero selects up to
+    /// eight workers. Available CPUs and remaining batches further limit
+    /// parallelism. One runs on the calling thread. Composite streams use
+    /// [`Precision::Frozen`].
     /// The reader exposes the selected [`ReaderDecoder`] through `decoder`,
     /// `read_with` and `finish`.
     pub fn open_with_precision(
@@ -321,15 +326,8 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
                 ),
             ));
         }
-        let resolved_threads = if decoder.fast().is_some() {
-            if threads == 0 {
-                thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(8)
-            } else {
-                threads
-            }
+        let fast_thread_limit = if decoder.fast().is_some() {
+            worker_limit(threads)
         } else {
             1
         };
@@ -338,7 +336,8 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
             source,
             decoder,
             precision,
-            fast_threads: resolved_threads,
+            fast_thread_limit,
+            fast_threads: 1,
             pipeline: None,
             access,
             range,
@@ -349,17 +348,44 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
         if reader.source.consumed_packets() != 0 {
             reader.restart_pass()?;
         }
+        reader.fast_threads = reader.workers_for_pass();
         Ok(reader)
+    }
+
+    fn workers_for_pass(&self) -> usize {
+        if self.fast_thread_limit == 1 {
+            return 1;
+        }
+        let mut first = self.source.first_packet_index() + self.source.consumed_packets();
+        if self.access == Access::Fast {
+            if self.range.frames == 0 {
+                return 1;
+            }
+            first = first.max((self.range.raw_start / 1024).saturating_sub(1));
+        }
+        let mut end = self.range.raw_end;
+        if self.range.drain_to_eof
+            && let Some(table) = self.source.table()
+        {
+            end = end.saturating_add(table.remainder_frames.max(0) as u64);
+        }
+        let packets = end.div_ceil(1024).saturating_sub(first);
+        let batch_size = if self.fast_decoder().is_some_and(FastDecoder::is_hoa) {
+            MEDIA_BATCH_PACKETS
+        } else {
+            BATCH_PACKETS
+        };
+        workers_for(self.fast_thread_limit, packets, batch_size)
     }
     /// Requested numerical precision mode.
     pub fn precision(&self) -> Precision {
         self.precision
     }
-    /// Whether the fast Float32 discrete-channel decoder is active for this stream.
+    /// Whether fast Float32 decoding is active for this stream.
     pub fn fast_active(&self) -> bool {
         self.decoder.fast().is_some()
     }
-    /// Worker thread count used when [`Reader::fast_active`] is true (`1` = calling thread).
+    /// Worker count for this pass (`1` = calling thread). Seeking recalculates it.
     pub fn fast_threads(&self) -> usize {
         self.fast_threads
     }
@@ -661,6 +687,7 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
         }
         self.state = PassState::Reading;
         self.range = range;
+        self.fast_threads = self.workers_for_pass();
         Ok(())
     }
     /// Complete the source's integrity checks (reading packets the range

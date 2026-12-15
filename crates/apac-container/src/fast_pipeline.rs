@@ -13,9 +13,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BATCH_PACKETS: usize = 8;
-const MEDIA_BATCH_PACKETS: usize = 4;
-const MAX_IN_FLIGHT_BYTES: usize = apac_core::MAX_PACKET_BUFFER;
+pub(crate) const BATCH_PACKETS: usize = 8;
+pub(crate) const MEDIA_BATCH_PACKETS: usize = 4;
+pub(crate) const MAX_IN_FLIGHT_BYTES: usize = apac_core::MAX_PACKET_BUFFER;
+
+pub(crate) fn worker_limit(threads: usize) -> usize {
+    if threads == 1 {
+        return 1;
+    }
+    let requested = if threads == 0 { 8 } else { threads };
+    requested.min(thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+pub(crate) fn workers_for(limit: usize, packets: u64, batch_size: usize) -> usize {
+    let batches = packets.div_ceil(batch_size as u64);
+    limit
+        .min(usize::try_from(batches).unwrap_or(usize::MAX))
+        .max(1)
+}
 
 pub(crate) struct PreparedItem {
     pub(crate) index: u64,
@@ -34,14 +49,62 @@ pub(crate) enum PipelineEvent<E> {
     WorkerFailed,
 }
 
-enum SourceEnd<E> {
+pub(crate) enum SourceEnd<E> {
     RangeEnd,
     Eof,
     Error(E),
 }
 
-struct JobBatch {
-    items: Vec<(u64, u64, Vec<u8>)>,
+pub(crate) struct JobBatch {
+    pub(crate) items: Vec<((u64, u64), usize, Vec<u8>)>,
+    pub(crate) bytes: usize,
+}
+
+/// Reserve the source's bound before consuming a packet. Once next_packet
+/// returns, the payload is already in memory and the cursor has advanced.
+pub(crate) fn read_batch<S: PacketSource>(
+    source: &mut S,
+    range: Range,
+    read_time: &mut Duration,
+    source_end: &mut Option<SourceEnd<S::Error>>,
+    capacity: usize,
+    free_bytes: usize,
+) -> JobBatch {
+    let mut items = Vec::with_capacity(capacity);
+    let mut used = 0;
+    for _ in 0..capacity {
+        if source.max_packet_bytes().min(MAX_IN_FLIGHT_BYTES) > free_bytes - used {
+            break;
+        }
+        let timer = Instant::now();
+        let next = source.next_packet();
+        *read_time += timer.elapsed();
+        let Packet {
+            index,
+            raw_frame,
+            bytes,
+        } = match next {
+            Ok(Some(packet)) => packet,
+            Ok(None) => {
+                *source_end = Some(SourceEnd::Eof);
+                break;
+            }
+            Err(err) => {
+                *source_end = Some(SourceEnd::Error(err));
+                break;
+            }
+        };
+        if !range.drain_to_eof && raw_frame >= range.raw_end {
+            *source_end = Some(SourceEnd::RangeEnd);
+            break;
+        }
+        used += bytes.len();
+        items.push(((index, raw_frame), bytes.len(), bytes));
+        if used >= free_bytes {
+            break;
+        }
+    }
+    JobBatch { items, bytes: used }
 }
 
 struct ResultBatch {
@@ -57,7 +120,7 @@ pub(crate) struct FastPipeline<E> {
     submitted_batches: usize,
     collected_batches: usize,
     in_flight_bytes: usize,
-    ready: VecDeque<PreparedItem>,
+    ready: VecDeque<(usize, PreparedItem)>,
     source_end: Option<SourceEnd<E>>,
 }
 
@@ -81,8 +144,7 @@ impl<E> FastPipeline<E> {
                 .spawn(move || {
                     while let Ok(batch) = jrx.recv() {
                         let mut out = Vec::with_capacity(batch.items.len());
-                        for (index, raw_frame, bytes) in batch.items {
-                            let len = bytes.len();
+                        for ((index, raw_frame), len, bytes) in batch.items {
                             let buf = brx.try_recv().unwrap_or_default();
                             let start = Instant::now();
                             let prepared = worker.prepare_with_buffer(bytes, buf);
@@ -153,79 +215,50 @@ impl<E> FastPipeline<E> {
         let max_in_flight_batches = self.workers * 2;
         while self.source_end.is_none()
             && self.submitted_batches - self.collected_batches < max_in_flight_batches
-            && (self.submitted_batches == self.collected_batches
-                || self.in_flight_bytes < MAX_IN_FLIGHT_BYTES)
+            && self.in_flight_bytes < MAX_IN_FLIGHT_BYTES
         {
-            let mut batch_items = Vec::with_capacity(BATCH_PACKETS);
-            let mut batch_bytes = 0usize;
-            for _ in 0..BATCH_PACKETS {
-                let timer = Instant::now();
-                let next = source.next_packet();
-                *read_time += timer.elapsed();
-                match next {
-                    Ok(Some(Packet {
-                        index,
-                        raw_frame,
-                        bytes,
-                    })) => {
-                        if !range.drain_to_eof && raw_frame >= range.raw_end {
-                            self.source_end = Some(SourceEnd::RangeEnd);
-                            break;
-                        }
-                        batch_bytes += bytes.len();
-                        batch_items.push((index, raw_frame, bytes));
-                        if self.in_flight_bytes + batch_bytes >= MAX_IN_FLIGHT_BYTES {
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        self.source_end = Some(SourceEnd::Eof);
-                        break;
-                    }
-                    Err(err) => {
-                        self.source_end = Some(SourceEnd::Error(err));
-                        break;
-                    }
-                }
-            }
-            if batch_items.is_empty() {
+            let batch = read_batch(
+                source,
+                range,
+                read_time,
+                &mut self.source_end,
+                BATCH_PACKETS,
+                MAX_IN_FLIGHT_BYTES - self.in_flight_bytes,
+            );
+            if batch.items.is_empty() {
                 break;
             }
+            self.in_flight_bytes += batch.bytes;
             let w = self.submitted_batches % self.workers;
-            if self.job_txs[w]
-                .send(JobBatch { items: batch_items })
-                .is_err()
-            {
+            if self.job_txs[w].send(batch).is_err() {
                 return PipelineEvent::WorkerFailed;
             }
             self.submitted_batches += 1;
-            self.in_flight_bytes += batch_bytes;
         }
 
-        if let Some(item) = self.ready.pop_front() {
-            return PipelineEvent::Packet(item);
-        }
-
-        if self.collected_batches < self.submitted_batches {
+        if self.ready.is_empty() && self.collected_batches < self.submitted_batches {
             let w = self.collected_batches % self.workers;
             let Ok(batch) = self.res_rxs[w].recv() else {
                 return PipelineEvent::WorkerFailed;
             };
             self.collected_batches += 1;
             for (index, raw_frame, payload_bytes, prepare_time, prepared) in batch.items {
-                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(payload_bytes);
-                self.ready.push_back(PreparedItem {
-                    index,
-                    raw_frame,
-                    prepared,
-                    worker_id: w,
-                    prepare_time,
-                    needs_resync: false,
-                });
+                self.ready.push_back((
+                    payload_bytes,
+                    PreparedItem {
+                        index,
+                        raw_frame,
+                        prepared,
+                        worker_id: w,
+                        prepare_time,
+                        needs_resync: false,
+                    },
+                ));
             }
-            if let Some(item) = self.ready.pop_front() {
-                return PipelineEvent::Packet(item);
-            }
+        }
+        if let Some((bytes, item)) = self.ready.pop_front() {
+            self.in_flight_bytes -= bytes;
+            return PipelineEvent::Packet(item);
         }
 
         match self.source_end.take() {
@@ -292,10 +325,7 @@ impl MediaPipeline {
     /// At most one worker per remaining batch. A single batch can be
     /// decoded directly on the calling thread.
     pub(crate) fn workers_for(limit: usize, packets: u64) -> usize {
-        let batches = packets.div_ceil(MEDIA_BATCH_PACKETS as u64);
-        limit
-            .min(usize::try_from(batches).unwrap_or(usize::MAX))
-            .max(1)
+        workers_for(limit, packets, MEDIA_BATCH_PACKETS)
     }
 
     /// Start `workers` background threads prefetching packets from

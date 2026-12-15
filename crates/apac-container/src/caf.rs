@@ -664,6 +664,13 @@ impl<R: Source> CafReader<R> {
             return Ok(None);
         };
         let index = self.cursor.next;
+        if self.expected.is_some() && size > u64::from(self.track.max_packet_bytes) {
+            return Err(invalid(
+                b"data",
+                offset,
+                "packet size exceeds validated maximum",
+            ));
+        }
         let mut bytes = vec![0; size as usize];
         read(&mut self.file, b"data", offset, &mut bytes)?;
         self.data_hash.update(&bytes);

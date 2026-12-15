@@ -132,20 +132,23 @@ class PcmOutputTests(unittest.TestCase):
         rate = 48000
         cookie = drc.cookie(rate)
         changes = [dict(header=True, metadata_only=True, loudness_value=47, gains=[5])]
-        changes += [dict(gains=[value]) for value in (12, 14, 22, 30, 8)]
+        # Leave at least four batches for parallel decoding after the prefix.
+        changes += [dict(gains=[value]) for value in (12, 14, 22, 30, 8)] * 6
         packets = [drc.packet(dict(absent=True, drc=change), rate)[0] for change in changes]
         source = self.path('.caf')
         source.write_bytes(caf(cookie, packets, rate)[0])
-        for start, access in ((3072, 'sequential'), (3072, 'fast'), (6144, 'fast')):
+        end = len(packets) * 1024
+        for start, access in ((3072, 'sequential'), (3072, 'fast'), (end, 'fast')):
             args = ('--access', access, '--start-frame', start)
             _, _, _, ref = self.export(source, 'wav', *args)
             for threads in (1, 4):
                 with self.subTest(start=start, access=access, threads=threads):
                     _, report = self.raw(source, *args, '--fast', '--threads', threads)
-                    self.assertEqual(report['fast_threads'], threads)
+                    self.assertTrue(1 <= report['fast_threads'] <= threads)
                     for key in ('metadata_before_output_sha256', 'metadata_after_processing_sha256'):
                         self.assertEqual(report['access'][key], ref['access'][key])
                     settings = report['pcm']['decoder_settings']['implementation']['value']
+                    self.assertEqual(settings['fast_threads'], report['fast_threads'])
                     for key, expected in (
                         ('numeric_profile', 'apac-sq-fast-f32-v2'),
                         ('backend', 'rust_discrete_sq_drc_off_fast_f32_v2'),
@@ -161,10 +164,11 @@ class PcmOutputTests(unittest.TestCase):
                     self.assertAlmostEqual(times['packet_decode_and_synthesis'], sum(parts), places=8)
                     self.assertNotIn('full_decode_parse', times)
                     self.assertNotIn('synthesis', times)
-                    if start == 6144:
+                    if start == end:
+                        self.assertEqual(report['fast_threads'], 1)
                         self.assertEqual(report['access']['prefix_scanned_packets'], len(packets))
                         self.assertEqual(parts, [0, 0, 0])
-                    elif threads == 1:
+                    elif report['fast_threads'] == 1:
                         self.assertEqual(parts[:2], [0, 0])
                         self.assertGreater(parts[2], 0)
                     else:

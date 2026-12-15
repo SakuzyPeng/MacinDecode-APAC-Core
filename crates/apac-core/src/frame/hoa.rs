@@ -38,13 +38,13 @@ pub struct SalientComponentConfiguration {
     pub coefficient_count: usize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HoaPath {
+pub(crate) enum HoaPath {
     Ambient,
     Salient,
     Mixed,
 }
 #[derive(Debug, Clone)]
-pub(super) struct HoaConfiguration {
+pub(crate) struct HoaConfiguration {
     pub order: u8,
     pub full_order: bool,
     pub controls: super::HoaSpatialControls,
@@ -52,7 +52,7 @@ pub(super) struct HoaConfiguration {
     pub level_id: u8,
     /// Output ACN coefficients; transport and core dimensions are independent.
     pub channels: u8,
-    pub source_layout: Arc<super::hoa_source::SourceLayout>,
+    pub(super) source_layout: Arc<super::hoa_source::SourceLayout>,
     pub static_remapping: Option<Arc<super::HoaStaticRemapping>>,
     pub recovery_slots: u8,
     pub dynamic_method: Option<u8>,
@@ -380,6 +380,14 @@ impl HoaConfiguration {
         (0..self.transport_channels)
             .filter(|&slot| !used[usize::from(slot)])
             .collect()
+    }
+    pub(crate) fn source_layout_spec(&self) -> (bool, u8, u8, u32) {
+        (
+            self.source_layout.extended,
+            self.source_layout.parameter,
+            self.source_layout.channels,
+            self.source_layout.layout.tag,
+        )
     }
     pub fn ambient_indices(&self) -> &[u8] {
         &self.ambient_selection[..usize::from(self.ambient_components)]
@@ -1364,6 +1372,23 @@ pub(super) fn restore(
         });
     }
     Ok(result)
+}
+
+pub(crate) fn salient_state_new(
+    dimensions: &[usize],
+    counts: &[usize],
+) -> super::SalientState {
+    super::SalientState::with_dimensions(dimensions, counts)
+}
+pub(crate) fn salient_history_mut(state: &mut super::SalientState) -> &mut [Vec<Vec<f64>>] {
+    &mut state.history
+}
+pub(crate) fn salient_finish_active(
+    state: &mut super::SalientState,
+    active: &[SalientComponentConfiguration],
+    packet_sha256: &str,
+) {
+    state.finish_active_components(active, packet_sha256);
 }
 
 /// Container/decoder dispatch uses the ASC discriminator, not channel count.

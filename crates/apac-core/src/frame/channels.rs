@@ -68,7 +68,7 @@ pub struct ChannelFrameContext {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) asp_header: bool,
     #[cfg_attr(feature = "serde", serde(skip))]
-    hoa: Option<super::hoa::HoaConfiguration>,
+    pub(crate) hoa: Option<super::hoa::HoaConfiguration>,
     #[cfg_attr(feature = "serde", serde(skip))]
     configuration: PacketConfiguration,
     #[cfg_attr(feature = "serde", serde(skip))]

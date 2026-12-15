@@ -28,11 +28,7 @@ impl ReaderDecoder {
     pub fn metadata_state(&self) -> MetadataState<'_> {
         match self {
             Self::Frozen(d) => d.metadata_state(),
-            Self::Fast(d) => MetadataState {
-                drc: d.drc_state(),
-                hoa: None,
-                components: None,
-            },
+            Self::Fast(d) => d.scanner().metadata_state(),
         }
     }
 

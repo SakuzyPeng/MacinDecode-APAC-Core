@@ -39,7 +39,7 @@ WAV 按其标准 speaker mask 的位顺序写入。7.1 和 7.1.4 的源顺序 `L
 mapac decode-sq input.caf -o output.wav --fast --threads 4
 ```
 
-`--fast` 选择离散声道的快速数值实现，`--access fast` 选择范围起点之前的扫描方式，两项可以组合。省略 `--fast` 会使用冻结实现。HOA 和组合流始终使用冻结实现。快速模式把 PCM 零统一写为正零，在同一构建中改变线程数不会改变 PCM 位模式。`--threads 1` 在调用线程执行，`0` 或省略线程数会自动选择最多 8 个工作线程。
+`--fast` 选择离散声道与单 ASC HOA 的快速数值实现，`--access fast` 选择范围起点之前的扫描方式，两项可以组合。省略 `--fast` 会使用冻结实现。组合流始终使用冻结实现。快速模式把 PCM 零统一写为正零，在同一构建中改变线程数不会改变 PCM 位模式。`--threads 1` 在调用线程执行，`0` 或省略线程数会自动选择最多 8 个工作线程。
 
 快速模式的报告标为 `apac-sq-fast-f32-v2` 和 `approximate_float32`。SQ 和 CAC 使用 Float32，有效 TNS 滤波及相应声道的窗口变换使用 Float64，以保留高阶滤波时的精度。范围报告的 `worker_preparation_sum` 是各工作线程准备已提交包的耗时之和，`ordered_commit` 是主线程顺序提交这些包的耗时，`calling_thread_decode` 记录单线程解码耗时。`packet_decode_and_synthesis` 为这三项之和。比较端到端速度请使用 `total`，并行执行时各包的处理时间会重叠。
 

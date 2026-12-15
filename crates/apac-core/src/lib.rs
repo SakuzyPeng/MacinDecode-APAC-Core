@@ -91,7 +91,10 @@ mod tables;
 
 pub use config::{Config, ParseError};
 pub use error::DecodeError;
-pub use fast::{FAST_NUMERIC_PROFILE, FastDecoder, FastPacketWorker, Precision, PreparedPacket};
+pub use fast::{
+    FAST_NUMERIC_PROFILE, FastDecoder, FastHoaPlanner, FastPacketWorker, HoaPlanOutcome,
+    HoaRenderJob, Precision, PreparedHoaCarriers, PreparedPacket,
+};
 pub use frame::{MAX_PACKET_BUFFER, PacketScanner, ScannedPacket};
 pub use model::ChannelLayout;
 pub use synthesis::{

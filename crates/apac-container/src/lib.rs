@@ -34,6 +34,7 @@ use std::{
 
 mod caf;
 mod fast_pipeline;
+mod hoa_pipeline;
 mod media;
 mod mp4;
 mod pcm;

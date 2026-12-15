@@ -14,7 +14,7 @@ pub fn format_sha256(method: u8) -> &'static str {
         crate::tables::HOA_SALIENT_PARTITION_FORMAT_SHA256
     }
 }
-pub(super) fn boundaries(count: usize, method: u8, short: bool) -> &'static [usize] {
+pub(crate) fn boundaries(count: usize, method: u8, short: bool) -> &'static [usize] {
     assert!((1..=16).contains(&count));
     assert!(method <= 2);
     if count <= 8 {

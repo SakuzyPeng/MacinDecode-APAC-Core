@@ -6,20 +6,23 @@
 //! packet-level parallelism while preserving all configuration/syntax/BWE2
 //! boundaries and atomic error rollback semantics.
 use super::bits::FastBitReader;
+use super::hoa::{
+    self, FastHoaPlanner, FastHoaWorkspace, HoaRenderJob, PreparedHoaCarriers,
+};
 use super::{huffman, imdct};
 use crate::config::ParseError;
 use crate::error::{DecodeError, Result};
-use crate::frame::{ChannelFrameContext, DrcState, ElementKind, MAX_PACKET_BUFFER, sfb};
+use crate::frame::{ChannelFrameContext, DrcState, ElementKind, HoaState, MAX_PACKET_BUFFER, sfb};
 use crate::prelude::*;
 use crate::synthesis::{FrameInfo, StreamInfo, StreamKind};
 use crate::tables;
 
 #[derive(Clone, Copy)]
-struct FastIcs {
-    block_type: u8,
-    max_sfb: usize,
-    group_count: usize,
-    group_lens: [u8; 8],
+pub(super) struct FastIcs {
+    pub(super) block_type: u8,
+    pub(super) max_sfb: usize,
+    pub(super) group_count: usize,
+    pub(super) group_lens: [u8; 8],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -81,13 +84,13 @@ struct CoreOutcome {
     core_end_bit: usize,
 }
 
-fn map_parse_err(stage: &'static str, err: ParseError) -> DecodeError {
+pub(super) fn map_parse_err(stage: &'static str, err: ParseError) -> DecodeError {
     let mut error = DecodeError::new(stage, err.to_string());
     error.bit_offset = Some(err.bit_offset);
     error
 }
 
-fn read_escaped(
+pub(super) fn read_escaped(
     bits: &mut FastBitReader<'_>,
     widths: &[usize],
 ) -> core::result::Result<u64, ParseError> {
@@ -105,18 +108,18 @@ fn read_escaped(
     Ok(value)
 }
 
-/// Parse the ASP header; returns `Some((start_bit, end_bit))` when an embedded
-/// preroll frame is present.
-fn parse_asp_header(
+/// Parse the ASP header; returns `(frame_type, Some((start_bit, end_bit)))`
+/// when an embedded preroll frame is present.
+pub(super) fn parse_asp_header_with_type(
     bits: &mut FastBitReader<'_>,
     context: &ChannelFrameContext,
-) -> core::result::Result<Option<(usize, usize)>, ParseError> {
+) -> core::result::Result<(u64, Option<(usize, usize)>), ParseError> {
     if !context.asp_header {
-        return Ok(None);
+        return Ok((0, None));
     }
     let frame_type = bits.read(2)?;
     if frame_type != 2 {
-        return Ok(None);
+        return Ok((frame_type, None));
     }
     if bits.read_bit()? {
         return Err(ParseError::new(
@@ -135,7 +138,7 @@ fn parse_asp_header(
         ));
     }
     if count == 0 {
-        return Ok(None);
+        return Ok((frame_type, None));
     }
     let size_offset = bits.position();
     let mut bytes = bits.read(16)?;
@@ -171,12 +174,30 @@ fn parse_asp_header(
         ));
     }
     bits.skip(preroll_bits - 2)?;
-    Ok(Some((start, start + preroll_bits)))
+    Ok((frame_type, Some((start, start + preroll_bits))))
+}
+
+/// Parse the ASP header; returns `Some((start_bit, end_bit))` when an embedded
+/// preroll frame is present.
+fn parse_asp_header(
+    bits: &mut FastBitReader<'_>,
+    context: &ChannelFrameContext,
+) -> core::result::Result<Option<(usize, usize)>, ParseError> {
+    parse_asp_header_with_type(bits, context).map(|(_, preroll)| preroll)
 }
 
 #[inline]
 fn read_ics(bits: &mut FastBitReader<'_>, rate: u64) -> core::result::Result<FastIcs, ParseError> {
     let block_type = bits.read(2)? as u8;
+    read_ics_with_block(bits, block_type, rate)
+}
+
+#[inline]
+pub(super) fn read_ics_with_block(
+    bits: &mut FastBitReader<'_>,
+    block_type: u8,
+    rate: u64,
+) -> core::result::Result<FastIcs, ParseError> {
     let short = block_type == 2;
     let start = bits.position();
     let max_sfb = bits.read(if short { 4 } else { 6 })? as usize;
@@ -212,7 +233,7 @@ fn read_ics(bits: &mut FastBitReader<'_>, rate: u64) -> core::result::Result<Fas
 /// Decode one channel's sections, scale factors, and dequantized Float32 spectrum
 /// directly into `spectrum` (zero heap allocation).
 #[inline]
-fn read_channel_stream(
+pub(super) fn read_channel_stream(
     bits: &mut FastBitReader<'_>,
     ics: &FastIcs,
     rate: u64,
@@ -339,7 +360,7 @@ fn read_channel_stream(
 
 /// Read CAC RLE gain runs and apply Float32 inverse mixing in place.
 #[inline]
-fn read_and_apply_cac(
+pub(super) fn read_and_apply_cac(
     bits: &mut FastBitReader<'_>,
     ics: &FastIcs,
     rate: u64,
@@ -455,7 +476,7 @@ fn read_and_apply_cac(
 
 /// Read TNS syntax and apply the frozen Float64 synthesis lattice in place.
 #[inline]
-fn read_and_apply_tns(
+pub(super) fn read_and_apply_tns(
     bits: &mut FastBitReader<'_>,
     ics: &FastIcs,
     rate: u64,
@@ -577,7 +598,7 @@ fn read_and_apply_tns(
 /// Read BWE2 control bits and parameters for one non-LFE element, enforcing
 /// `bwe2-unavailable` when the `bwe2` feature is disabled.
 #[inline]
-fn read_and_apply_bwe2(
+pub(super) fn read_and_apply_bwe2(
     bits: &mut FastBitReader<'_>,
     ics: &[FastIcs],
     rate: u64,
@@ -818,7 +839,7 @@ fn parse_core_elements(
 /// Fast-path tail validation for streams with no DRC, no scene updates, and no
 /// custom auxiliary payloads: optional trimming + byte alignment + EOF check.
 #[inline]
-fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), ParseError> {
+pub(super) fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), ParseError> {
     if bits.read_bit()? {
         let start = bits.position();
         let leading = read_escaped(bits, &[11, 16, 20])?;
@@ -849,48 +870,62 @@ fn parse_simple_tail(bits: &mut FastBitReader<'_>) -> core::result::Result<(), P
     Ok(())
 }
 
-/// Fast Float32 decoder for discrete-channel APAC streams (Mono, Stereo, 5.1,
-/// 7.1, 7.1.4, 9.1.6, and 22.2).
+/// Fast Float32 decoder for discrete-channel (Mono, Stereo, 5.1, 7.1, 7.1.4,
+/// 9.1.6, 22.2) and single-ASC HOA APAC streams.
 ///
-/// Unlike [`crate::Decoder`], `FastDecoder` uses Float32 SQ/CAC arithmetic and a
-/// Radix-4 IMDCT for unfiltered channels. Effective TNS filters and their
-/// window transforms use Float64. Output differs from `apac-sq-math-v2`
-/// (typically matching within ~1e-6 RMS). All syntax, configuration, BWE2, and
-/// error-atomicity guarantees are preserved.
+/// Unlike [`crate::Decoder`], `FastDecoder` uses Float32 SQ/CAC/HOA-recovery
+/// arithmetic and a Radix-4 IMDCT for unfiltered channels. Effective TNS
+/// filters and extreme TNS window transforms use Float64. Output differs from
+/// `apac-sq-math-v2` (typically matching within ~1e-6 RMS). All syntax,
+/// configuration, BWE2, and error-atomicity guarantees are preserved.
 #[derive(Clone)]
 pub struct FastDecoder {
     scanner: crate::Decoder,
     overlaps: Vec<[f32; 1024]>,
     workspace: FastWorkspace,
+    hoa_workspace: Option<Box<FastHoaWorkspace>>,
     stream: Arc<()>,
 }
 
 impl FastDecoder {
-    /// Parse `cookie` and construct a fast discrete-channel decoder.
+    /// Parse `cookie` and construct a fast discrete-channel or HOA decoder.
     pub fn from_cookie(cookie: &[u8]) -> Result<Self> {
         Self::new(&crate::config::Config::parse(cookie)?)
     }
 
-    /// Build a fast decoder for a discrete-channel [`Config`](crate::Config).
+    /// Build a fast decoder for a discrete-channel or single-ASC HOA
+    /// [`Config`](crate::Config).
     ///
-    /// Returns an error for HOA or composite configurations (callers using
+    /// Returns an error for composite configurations (callers using
     /// [`crate::Precision::Fast`] can fall back to [`crate::Decoder`]).
     pub fn new(config: &crate::config::Config) -> Result<Self> {
         let scanner = crate::Decoder::new(config)?;
         let info = scanner.info();
-        if !matches!(info.kind, StreamKind::Stereo | StreamKind::Channels) {
+        if !matches!(
+            info.kind,
+            StreamKind::Stereo | StreamKind::Channels | StreamKind::Hoa
+        ) {
             return Err(DecodeError::new(
                 "Fast SQ decoder",
-                "fast decoder supports discrete-channel streams only",
+                "fast decoder supports discrete-channel and single-ASC HOA streams only",
             ));
         }
         let channels = info.channel_count as usize;
+        let is_hoa = info.kind == StreamKind::Hoa;
+        let hoa_workspace = is_hoa.then(|| Box::new(FastHoaWorkspace::new(scanner.transport())));
         Ok(Self {
             scanner,
             overlaps: vec![[0.0f32; 1024]; channels],
-            workspace: FastWorkspace::new(channels),
+            workspace: FastWorkspace::new(if is_hoa { 0 } else { channels }),
+            hoa_workspace,
             stream: Arc::new(()),
         })
+    }
+
+    /// Whether this decoder handles an HOA stream (requiring the two-stage
+    /// parallel worker path when multithreading).
+    pub fn is_hoa(&self) -> bool {
+        self.hoa_workspace.is_some()
     }
 
     /// Whether `config` is eligible for [`FastDecoder`].
@@ -988,20 +1023,42 @@ impl FastDecoder {
     }
 
     /// Create a stateless, `Send + Clone` worker that runs the packet-independent
-    /// part of decoding (parsing, dequantization, CAC, TNS, BWE2, IMDCT, and
-    /// windowing) on any thread. Finish each [`PreparedPacket`] in packet order
-    /// via [`FastDecoder::finish_prepared`].
+    /// part of decoding on any thread. Finish each [`PreparedPacket`] in packet
+    /// order via [`FastDecoder::finish_prepared`].
     pub fn worker(&self) -> FastPacketWorker {
+        let is_hoa = self.is_hoa();
         FastPacketWorker {
             context: self.scanner.transport().clone(),
-            workspace: FastWorkspace::new(usize::from(self.scanner.transport().channel_count)),
+            workspace: FastWorkspace::new(if is_hoa {
+                0
+            } else {
+                usize::from(self.scanner.transport().channel_count)
+            }),
+            hoa_workspace: is_hoa
+                .then(|| Box::new(FastHoaWorkspace::new(self.scanner.transport()))),
             stream: Arc::clone(&self.stream),
         }
+    }
+
+    /// Create a shadow Stage-2 planner for two-stage parallel HOA decoding,
+    /// cloned from the current committed HOA and DRC state. Returns `None` for
+    /// discrete-channel decoders.
+    pub fn hoa_planner(&self) -> Option<FastHoaPlanner> {
+        let hoa = self.scanner.hoa_state()?.clone();
+        Some(FastHoaPlanner {
+            context: self.scanner.transport().clone(),
+            hoa: Arc::new(hoa),
+            drc: Arc::new(self.drc_state().clone()),
+            stream: Arc::clone(&self.stream),
+        })
     }
 
     /// Decode one outer packet into `out` (at least `1024 * channel_count`
     /// interleaved Float32 samples). On error, state is unchanged.
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<FrameInfo> {
+        if self.hoa_workspace.is_some() {
+            return self.decode_hoa(packet, out);
+        }
         let channels = usize::from(self.scanner.transport().channel_count);
         let needed = 1024 * channels;
         if out.len() < needed {
@@ -1171,6 +1228,144 @@ impl FastDecoder {
         Ok(counts)
     }
 
+    fn decode_hoa(&mut self, packet: &[u8], out: &mut [f32]) -> Result<FrameInfo> {
+        let channels = usize::from(self.scanner.transport().channel_count);
+        let needed = 1024 * channels;
+        if out.len() < needed {
+            return Err(DecodeError::new(
+                "Fast HOA decoder",
+                format!(
+                    "output buffer holds {} samples, {needed} required",
+                    out.len()
+                ),
+            ));
+        }
+        if packet.is_empty() || packet.len() > MAX_PACKET_BUFFER {
+            return Err(DecodeError::new(
+                "Fast HOA decoder",
+                "packet must contain 1..16 MiB",
+            ));
+        }
+        let mut bits = FastBitReader::new(packet);
+        let (frame_type, preroll) = parse_asp_header_with_type(&mut bits, self.scanner.transport())
+            .map_err(|e| map_parse_err("Fast HOA decoder", e))?;
+        let current_start = bits.position();
+        if let Some((start_bit, end_bit)) = preroll {
+            return self.decode_hoa_with_preroll(
+                packet,
+                start_bit,
+                end_bit,
+                current_start,
+                frame_type,
+                out,
+            );
+        }
+        let context = self.scanner.transport();
+        let hoa_state = self.scanner.hoa_state().expect("HOA state");
+        let drc_state = self.scanner.metadata_state().drc;
+        let ws = self.hoa_workspace.as_mut().expect("HOA workspace");
+        let (counts, next_hoa, next_drc) = hoa::decode_hoa_single(
+            packet,
+            current_start,
+            frame_type,
+            context,
+            hoa_state,
+            drc_state,
+            ws,
+            &mut self.overlaps,
+            "Fast HOA decoder",
+            0,
+        )?;
+        imdct::interleave_planar(&ws.planar, out);
+        self.scanner.set_fast_hoa_state(next_hoa);
+        if let Some(drc) = next_drc {
+            self.scanner.set_fast_drc(drc);
+        }
+        Ok(counts)
+    }
+
+    #[cold]
+    fn decode_hoa_with_preroll(
+        &mut self,
+        packet: &[u8],
+        preroll_start: usize,
+        preroll_end: usize,
+        current_start: usize,
+        frame_type: u64,
+        out: &mut [f32],
+    ) -> Result<FrameInfo> {
+        let embedded = &packet[preroll_start / 8..preroll_end / 8];
+        let mut inner_bits = FastBitReader::new(embedded);
+        let (inner_type, nested) =
+            parse_asp_header_with_type(&mut inner_bits, self.scanner.transport()).map_err(
+                |mut e| {
+                    e.bit_offset += preroll_start;
+                    map_parse_err("Fast HOA preroll", e)
+                },
+            )?;
+        if nested.is_some() {
+            return Err(DecodeError::new(
+                "Fast HOA preroll",
+                "nested embedded preroll is unsupported",
+            ));
+        }
+        let inner_start = inner_bits.position();
+
+        let context = self.scanner.transport();
+        let init_hoa = self.scanner.hoa_state().expect("HOA state");
+        let mut next_drc = self.scanner.metadata_state().drc.clone();
+        let mut next_overlaps = self.overlaps.clone();
+        let ws = self.hoa_workspace.as_mut().expect("HOA workspace");
+
+        let (inner_info, mid_hoa, mid_drc) = hoa::decode_hoa_single(
+            embedded,
+            inner_start,
+            inner_type,
+            context,
+            init_hoa,
+            &next_drc,
+            ws,
+            &mut next_overlaps,
+            "Fast HOA preroll",
+            preroll_start,
+        )?;
+        if let Some(drc) = mid_drc {
+            next_drc = drc;
+        }
+        let (cur_info, final_hoa, final_drc) = hoa::decode_hoa_single(
+            packet,
+            current_start,
+            frame_type,
+            context,
+            &mid_hoa,
+            &next_drc,
+            ws,
+            &mut next_overlaps,
+            "Fast HOA decoder",
+            0,
+        )?;
+        if let Some(drc) = final_drc {
+            next_drc = drc;
+        }
+
+        let counts = FrameInfo {
+            embedded_preroll_frames: 1,
+            embedded_cpe_absent: u64::from(inner_info.cpe_absent),
+            embedded_absent_elements: inner_info.absent_elements,
+            cpe_absent: cur_info.cpe_absent,
+            absent_elements: cur_info.absent_elements,
+            drc_payload_frames: inner_info.drc_payload_frames + cur_info.drc_payload_frames,
+            drc_missing_history_frames: inner_info.drc_missing_history_frames
+                + cur_info.drc_missing_history_frames,
+        };
+
+        self.overlaps = next_overlaps;
+        imdct::interleave_planar(&ws.planar, out);
+        self.scanner.set_fast_hoa_state(final_hoa);
+        self.scanner.set_fast_drc(next_drc);
+        Ok(counts)
+    }
+
     /// Finish a [`PreparedPacket`] produced by a [`FastPacketWorker`] of this
     /// decoder in packet order, applying overlap-add and any stateful tail.
     /// Returns the recycled sample buffer for optional reuse by workers.
@@ -1201,6 +1396,32 @@ impl FastDecoder {
             PreparedBody::Sequential(packet) => {
                 let info = self.decode(&packet, out)?;
                 Ok((info, Vec::new()))
+            }
+            PreparedBody::Failed(error) => Err(error),
+            PreparedBody::HoaReady {
+                windowed,
+                frame_info,
+                next_hoa,
+                next_drc,
+            } => {
+                let ws = self.hoa_workspace.as_mut().expect("HOA workspace");
+                for ch in 0..channels {
+                    let overlap = &mut self.overlaps[ch];
+                    let dst = &mut ws.planar[ch];
+                    let base = ch * 2048;
+                    let first = &windowed[base..base + 1024];
+                    let second = &windowed[base + 1024..base + 2048];
+                    for i in 0..1024 {
+                        dst[i] = first[i] + overlap[i];
+                    }
+                    overlap.copy_from_slice(second);
+                }
+                imdct::interleave_planar(&ws.planar, out);
+                self.scanner.set_fast_hoa_state(Arc::unwrap_or_clone(next_hoa));
+                if let Some(drc) = next_drc {
+                    self.scanner.set_fast_drc(Arc::unwrap_or_clone(drc));
+                }
+                Ok((frame_info, windowed))
             }
             PreparedBody::Ready {
                 windowed,
@@ -1259,6 +1480,7 @@ impl FastDecoder {
 pub struct FastPacketWorker {
     context: ChannelFrameContext,
     workspace: FastWorkspace,
+    hoa_workspace: Option<Box<FastHoaWorkspace>>,
     stream: Arc<()>,
 }
 
@@ -1267,6 +1489,15 @@ pub struct FastPacketWorker {
 pub struct PreparedPacket {
     stream: Arc<()>,
     body: PreparedBody,
+}
+
+impl PreparedPacket {
+    pub(super) fn sequential(stream: Arc<()>, packet: Vec<u8>) -> Self {
+        Self {
+            stream,
+            body: PreparedBody::Sequential(packet),
+        }
+    }
 }
 
 enum PreparedBody {
@@ -1279,10 +1510,118 @@ enum PreparedBody {
         tail_packet: Option<Vec<u8>>,
         core_end_bit: usize,
     },
+    HoaReady {
+        windowed: Vec<f32>,
+        frame_info: FrameInfo,
+        next_hoa: Arc<HoaState>,
+        next_drc: Option<Arc<DrcState>>,
+    },
+    Failed(DecodeError),
     Sequential(Vec<u8>),
 }
 
 impl FastPacketWorker {
+    /// Whether this worker belongs to an HOA [`FastDecoder`].
+    pub fn is_hoa(&self) -> bool {
+        self.hoa_workspace.is_some()
+    }
+
+    /// Stage 1 parallel HOA worker: decode carrier spectra independently of
+    /// cross-packet HOA/DRC state, reusing `carriers_buf`.
+    pub fn prepare_hoa_carriers(
+        &mut self,
+        packet: Vec<u8>,
+        carriers_buf: Vec<[f32; 1024]>,
+    ) -> PreparedHoaCarriers {
+        let ws = self
+            .hoa_workspace
+            .as_mut()
+            .expect("prepare_hoa_carriers requires an HOA worker");
+        hoa::worker_prepare_hoa_carriers(
+            &self.context,
+            &self.stream,
+            packet,
+            carriers_buf,
+            &mut ws.present,
+        )
+    }
+
+    /// Stage 3 parallel HOA worker: execute spatial recovery, source-layout /
+    /// dynamic selection, and windowed IMDCT for a planned [`HoaRenderJob`].
+    /// Returns the finished [`PreparedPacket`] and the recycled carrier buffer.
+    pub fn render_hoa(
+        &mut self,
+        job: HoaRenderJob,
+        mut windowed: Vec<f32>,
+    ) -> (PreparedPacket, Vec<[f32; 1024]>) {
+        if !Arc::ptr_eq(&job.stream, &self.stream) {
+            return (
+                PreparedPacket {
+                    stream: Arc::clone(&self.stream),
+                    body: PreparedBody::Failed(DecodeError::new(
+                        "Fast HOA decoder",
+                        "HOA render job belongs to a different decoder",
+                    )),
+                },
+                job.carriers,
+            );
+        }
+        let ws = self
+            .hoa_workspace
+            .as_mut()
+            .expect("render_hoa requires an HOA worker");
+        let plan = *job.plan;
+        let use_output = match hoa::reconstruct_hoa_spectra(
+            &job.carriers,
+            &plan,
+            &mut ws.recovery,
+            &mut ws.source_tmp,
+            &mut ws.output,
+        ) {
+            Ok(use_output) => use_output,
+            Err(err) => {
+                return (
+                    PreparedPacket {
+                        stream: Arc::clone(&self.stream),
+                        body: PreparedBody::Failed(err),
+                    },
+                    job.carriers,
+                );
+            }
+        };
+        let spectra = if use_output {
+            &mut ws.output[..plan.output_channels]
+        } else {
+            &mut ws.recovery[..plan.output_channels]
+        };
+        if let Err(err) = hoa::synthesize_hoa_windowed(
+            spectra,
+            plan.common_window,
+            plan.any_tns,
+            &mut windowed,
+        ) {
+            return (
+                PreparedPacket {
+                    stream: Arc::clone(&self.stream),
+                    body: PreparedBody::Failed(err),
+                },
+                job.carriers,
+            );
+        }
+        (
+            PreparedPacket {
+                stream: Arc::clone(&self.stream),
+                body: PreparedBody::HoaReady {
+                    windowed,
+                    frame_info: plan.frame_info,
+                    next_hoa: plan.next_hoa,
+                    next_drc: plan.next_drc,
+                },
+            },
+            job.carriers,
+        )
+    }
+
     /// Prepare one packet using a newly allocated windowed sample buffer.
     pub fn prepare(&mut self, packet: Vec<u8>) -> PreparedPacket {
         let channels = usize::from(self.context.channel_count);
@@ -1296,6 +1635,12 @@ impl FastPacketWorker {
         packet: Vec<u8>,
         mut windowed: Vec<f32>,
     ) -> PreparedPacket {
+        if self.hoa_workspace.is_some() {
+            return PreparedPacket {
+                stream: Arc::clone(&self.stream),
+                body: PreparedBody::Sequential(packet),
+            };
+        }
         let channels = usize::from(self.context.channel_count);
         if packet.is_empty() || packet.len() > MAX_PACKET_BUFFER {
             return PreparedPacket {
@@ -1490,18 +1835,24 @@ mod tests {
     }
 
     #[test]
-    fn fast_decoder_rejects_hoa_and_enforces_bwe2_unavailable() {
-        let hoa_doc: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../data/hoa-ambient-state-v1.json"))
-                .unwrap();
-        let hoa_cookie = hex(hoa_doc["cookie"].as_str().unwrap());
-        let hoa_cfg = Config::parse(&hoa_cookie).unwrap();
-        assert!(!FastDecoder::supports_config(&hoa_cfg));
-        assert!(FastDecoder::new(&hoa_cfg).is_err());
+    fn fast_decoder_rejects_composite_and_enforces_bwe2_unavailable() {
+        let shared_doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../data/hoa-shared-state-v1.json")).unwrap();
+        let composite_cookie = shared_doc["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|f| {
+                let c = hex(f["cookie"].as_str()?);
+                let cfg = Config::parse(&c).ok()?;
+                cfg.is_composite().then_some(cfg)
+            })
+            .expect("composite cookie in hoa-shared-state-v1");
+        assert!(!FastDecoder::supports_config(&composite_cookie));
+        assert!(FastDecoder::new(&composite_cookie).is_err());
 
         // Verify active BWE2 returns bwe2-unavailable when bwe2 feature is disabled.
         if !crate::BWE2_ENABLED {
-            // Stereo cookie from channel-state-fixtures (CPE, 48 kHz)
             let doc: serde_json::Value = serde_json::from_str(include_str!(
                 "../../../../data/channel-state-fixtures-v1.json"
             ))
@@ -1515,11 +1866,6 @@ mod tests {
             let cookie = hex(stereo["cookie"].as_str().unwrap());
             let mut fast = FastDecoder::from_cookie(&cookie).unwrap();
             let mut out = vec![0.0f32; 2048];
-            // Craft a minimal Stereo packet: type=0(2b), present=1(1b), coding=0(1b),
-            // left_ics: block=0(2b), max_sfb=0(6b), global_gain=0(8b),
-            // shared=1(1b), right global_gain=0(8b),
-            // tns_l=0(1b), tns_r=0(1b), bwe2 flags = 1, 0 -> wait: max_sfb=0 gates CPE BWE2,
-            // so test SCE (Mono) where active = flags[0] even at max_sfb=0!
             let mono = doc["fixtures"]
                 .as_array()
                 .unwrap()
@@ -1529,16 +1875,6 @@ mod tests {
             let mono_cookie = hex(mono["cookie"].as_str().unwrap());
             let mut fast_mono = FastDecoder::from_cookie(&mono_cookie).unwrap();
             let mut out_mono = vec![0.0f32; 1024];
-            // Mono packet bits:
-            // frame_type=0 (2b), present=1 (1b), coding=0 (1b),
-            // block=0 (2b), max_sfb=0 (6b), global_gain=0 (8b),
-            // tns_present=0 (1b), bwe2_flag=1 (1b), lsf0=0 (9b), lsf1=0 (9b), padding...
-            // Total = 40 bits = 5 bytes:
-            // 00_1_0_00_00 = 0x20
-            // 0000_0000 = 0x00
-            // 0000_0_1_00 = 0x04
-            // 00000000 = 0x00
-            // 00000000 = 0x00
             let pkt = [0x20u8, 0x00, 0x04, 0x00, 0x00];
             let err = fast_mono.decode(&pkt, &mut out_mono).unwrap_err();
             assert!(
@@ -1547,5 +1883,249 @@ mod tests {
             );
             let _ = fast.decode(&[], &mut out).unwrap_err();
         }
+    }
+
+    #[test]
+    fn fast_decoder_matches_frozen_across_all_hoa_state_fixtures_and_two_stage_pipeline() {
+        let fixture_docs: &[(&str, &str)] = &[
+            (
+                "hoa-ambient",
+                include_str!("../../../../data/hoa-ambient-state-v1.json"),
+            ),
+            (
+                "hoa-static-ambient",
+                include_str!("../../../../data/hoa-static-ambient-state-v1.json"),
+            ),
+            (
+                "hoa-ambient-counts",
+                include_str!("../../../../data/hoa-ambient-counts-state-v1.json"),
+            ),
+            (
+                "hoa-salient",
+                include_str!("../../../../data/hoa-salient-state-v1.json"),
+            ),
+            (
+                "hoa-salient-counts",
+                include_str!("../../../../data/hoa-salient-counts-state-v1.json"),
+            ),
+            (
+                "hoa-mixed",
+                include_str!("../../../../data/hoa-mixed-state-v1.json"),
+            ),
+            (
+                "hoa-additive",
+                include_str!("../../../../data/hoa-additive-state-v1.json"),
+            ),
+            (
+                "hoa-dynamic",
+                include_str!("../../../../data/hoa-dynamic-state-v1.json"),
+            ),
+            (
+                "hoa-dynamic-domains",
+                include_str!("../../../../data/hoa-dynamic-domains-state-v1.json"),
+            ),
+            (
+                "hoa-remapping",
+                include_str!("../../../../data/hoa-remapping-state-v1.json"),
+            ),
+            (
+                "hoa-source-layout",
+                include_str!("../../../../data/hoa-source-layout-state-v1.json"),
+            ),
+            (
+                "hoa-controls-v1",
+                include_str!("../../../../data/hoa-controls-state-v1.json"),
+            ),
+            (
+                "hoa-controls-v2",
+                include_str!("../../../../data/hoa-controls-state-v2.json"),
+            ),
+            (
+                "hoa-order1",
+                include_str!("../../../../data/hoa-order1-state-v1.json"),
+            ),
+            (
+                "hoa-orders",
+                include_str!("../../../../data/hoa-orders-state-v1.json"),
+            ),
+            (
+                "hoa-expanded-orders",
+                include_str!("../../../../data/hoa-expanded-orders-state-v1.json"),
+            ),
+            (
+                "hoa-component-orders",
+                include_str!("../../../../data/hoa-component-orders-state-v1.json"),
+            ),
+            (
+                "hoa-partial",
+                include_str!("../../../../data/hoa-partial-state-v1.json"),
+            ),
+            (
+                "hoa-partition",
+                include_str!("../../../../data/hoa-partition-state-v1.json"),
+            ),
+            (
+                "hoa-quantization",
+                include_str!("../../../../data/hoa-quantization-state-v1.json"),
+            ),
+            (
+                "hoa-subbands",
+                include_str!("../../../../data/hoa-subbands-state-v1.json"),
+            ),
+            (
+                "hoa-spatial-subbands",
+                include_str!("../../../../data/hoa-spatial-subbands-state-v1.json"),
+            ),
+            (
+                "hoa-transports",
+                include_str!("../../../../data/hoa-transports-state-v1.json"),
+            ),
+            (
+                "hoa-shared",
+                include_str!("../../../../data/hoa-shared-state-v1.json"),
+            ),
+        ];
+
+        let mut tested = 0usize;
+        for &(doc_name, raw) in fixture_docs {
+            let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let entries: Vec<&serde_json::Value> = if let Some(arr) = doc.get("fixtures").and_then(|v| v.as_array()) {
+                arr.iter().collect()
+            } else {
+                vec![&doc]
+            };
+            for (idx, fixture) in entries.iter().enumerate() {
+                let Some(cookie_hex) = fixture.get("cookie").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let cookie = hex(cookie_hex);
+                let Ok(cfg) = Config::parse(&cookie) else {
+                    continue;
+                };
+                let Ok(mut frozen) = crate::Decoder::new(&cfg) else {
+                    continue;
+                };
+                if frozen.info().kind != StreamKind::Hoa {
+                    continue;
+                }
+                let mut fast = FastDecoder::new(&cfg).expect("FastDecoder supports single-ASC HOA");
+                assert!(fast.is_hoa());
+                let mut par = FastDecoder::new(&cfg).unwrap();
+                let mut worker = par.worker();
+                assert!(worker.is_hoa());
+                let mut planner = par.hoa_planner().expect("HOA planner");
+                let ch = frozen.info().channel_count as usize;
+                let mut out_ref = vec![0.0f32; 1024 * ch];
+                let mut out_fast = vec![0.0f32; 1024 * ch];
+                let mut out_par = vec![0.0f32; 1024 * ch];
+                let mut carriers_buf = Vec::new();
+                let mut windowed_buf = Vec::new();
+
+                let mut seq: Vec<Vec<u8>> = Vec::new();
+                for key in ["first", "second", "good", "preroll", "refresh", "update", "third"] {
+                    if let Some(p) = fixture.get(key).and_then(|v| v.as_str()) {
+                        seq.push(hex(p));
+                    }
+                }
+                if let Some(arr) = fixture.get("packets").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            seq.push(hex(s));
+                        }
+                    }
+                }
+
+                for (p_idx, pkt) in seq.iter().enumerate() {
+                    let ref_res = frozen.decode(pkt, &mut out_ref);
+                    let fast_res = fast.decode(pkt, &mut out_fast);
+                    assert_eq!(
+                        ref_res.is_ok(),
+                        fast_res.is_ok(),
+                        "{doc_name}[{idx}] pkt {p_idx}: ref={ref_res:?}, fast={fast_res:?}"
+                    );
+                    if let (Ok(info_ref), Ok(info_fast)) = (ref_res, fast_res) {
+                        assert_eq!(
+                            info_ref, info_fast,
+                            "{doc_name}[{idx}] pkt {p_idx}: FrameInfo mismatch"
+                        );
+                        assert_eq!(
+                            frozen.metadata_sha256(),
+                            fast.scanner().metadata_sha256(),
+                            "{doc_name}[{idx}] pkt {p_idx}: metadata_sha256 mismatch"
+                        );
+                        let max_err = out_ref
+                            .iter()
+                            .zip(&out_fast)
+                            .map(|(&a, &b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_err < 1e-4,
+                            "{doc_name}[{idx}] pkt {p_idx}: ch={ch} max_err={max_err}"
+                        );
+
+                        // Verify two-stage parallel HOA path is bit-identical to single-thread FastDecoder.
+                        let stage1 = worker.prepare_hoa_carriers(pkt.clone(), carriers_buf);
+                        let planned = planner.plan(stage1).unwrap();
+                        let prepared = match planned {
+                            crate::HoaPlanOutcome::Render(job) => {
+                                let (prep, rec_carriers) = worker.render_hoa(job, windowed_buf);
+                                carriers_buf = rec_carriers;
+                                prep
+                            }
+                            crate::HoaPlanOutcome::Sequential(prep) => {
+                                carriers_buf = Vec::new();
+                                prep
+                            }
+                        };
+                        let (info_par, rec_win) = par.finish_prepared(prepared, &mut out_par).unwrap();
+                        windowed_buf = rec_win;
+                        if matches!(
+                            par.hoa_planner().map(|_| ()),
+                            Some(())
+                        ) {
+                            // Keep planner synced after Sequential (preroll) packets.
+                            planner = par.hoa_planner().unwrap();
+                        }
+                        assert_eq!(info_fast, info_par, "{doc_name}[{idx}] pkt {p_idx}");
+                        assert_eq!(
+                            out_fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            out_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{doc_name}[{idx}] pkt {p_idx}: single vs parallel bit mismatch"
+                        );
+                        assert_eq!(
+                            fast.scanner().metadata_sha256(),
+                            par.scanner().metadata_sha256(),
+                            "{doc_name}[{idx}] pkt {p_idx}: parallel metadata_sha256 mismatch"
+                        );
+                    }
+                }
+
+                // Error atomicity: failing packets must leave overlaps and metadata untouched.
+                let before_overlaps = fast.overlaps.clone();
+                let before_meta = fast.scanner().metadata_sha256();
+                for err_key in [
+                    "bad",
+                    "corrupt",
+                    "late_error",
+                    "late_drc_error",
+                    "invalid",
+                    "truncated",
+                ] {
+                    if let Some(bad_hex) = fixture.get(err_key).and_then(|v| v.as_str()) {
+                        let bad = hex(bad_hex);
+                        if frozen.decode(&bad, &mut out_ref).is_err() {
+                            assert!(
+                                fast.decode(&bad, &mut out_fast).is_err(),
+                                "{doc_name}[{idx}] {err_key} unexpectedly succeeded"
+                            );
+                            assert_eq!(fast.overlaps, before_overlaps);
+                            assert_eq!(fast.scanner().metadata_sha256(), before_meta);
+                        }
+                    }
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested >= 30, "expected >= 30 HOA state fixtures, got {tested}");
     }
 }

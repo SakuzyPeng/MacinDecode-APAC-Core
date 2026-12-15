@@ -84,10 +84,10 @@ pub fn format_sha256() -> &'static str {
 pub fn frame_state_sha256() -> &'static str {
     crate::tables::HOA_FRAME_CONFIGURATION_STATE_SHA256
 }
-pub(super) fn mean(index: usize) -> f64 {
+pub(crate) fn mean(index: usize) -> f64 {
     f64::from(f32::from_bits(crate::tables::HOA_CONTROL_MEANS[index]))
 }
-pub(super) fn boundaries(count: usize, method: usize) -> &'static [usize] {
+pub(crate) fn boundaries(count: usize, method: usize) -> &'static [usize] {
     crate::tables::HOA_CONTROL_GRIDS[method * 16 + count - 1].long_ends
 }
 

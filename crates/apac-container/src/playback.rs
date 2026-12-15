@@ -5,13 +5,15 @@
 //! index can be saved and loaded again for the same input.
 use crate::{
     Error, Media, PacketCursor, Precision, ReadError, ReaderBackend, ReaderDecoder, Source,
-    fast_pipeline::{MediaPipeline, MediaPipelineError},
+    fast_pipeline::{MediaPipeline, MediaPipelineError, MediaPreparedItem},
+    hoa_pipeline::HoaMediaPipeline,
     media::PacketRange,
     reader_decoder::BackendMut,
     saved::{self, SavedIndex},
 };
 use apac_core::{
-    Checkpoint, Decoder, FastDecoder, PacketScanner, ScannedPacket, StreamKind, error::DecodeError,
+    Checkpoint, Decoder, FastDecoder, FastHoaPlanner, PacketScanner, ScannedPacket, StreamKind,
+    error::DecodeError,
 };
 use std::{
     collections::VecDeque,
@@ -418,6 +420,31 @@ impl<'scope> ScanAhead<'scope> {
     }
 }
 
+enum PlaybackPipeline {
+    Discrete(MediaPipeline),
+    Hoa(HoaMediaPipeline),
+}
+
+impl PlaybackPipeline {
+    fn recycle(&self, worker_id: usize, buf: Vec<f32>) {
+        match self {
+            Self::Discrete(p) => p.recycle(worker_id, buf),
+            Self::Hoa(p) => p.recycle(worker_id, buf),
+        }
+    }
+    fn resync(&mut self, planner: FastHoaPlanner) {
+        if let Self::Hoa(p) = self {
+            p.resync(planner);
+        }
+    }
+    fn next<R: Source>(&mut self, media: &mut Media<R>) -> Result<MediaPreparedItem, MediaPipelineError> {
+        match self {
+            Self::Discrete(p) => p.next(media),
+            Self::Hoa(p) => p.next(media),
+        }
+    }
+}
+
 /// Decodes a [`Media`] input into interleaved `f32` PCM with frame-exact,
 /// bounded-cost seeking, for players.
 ///
@@ -455,7 +482,7 @@ pub struct Playback<R, D = Decoder> {
     // The result receivers are !Sync. Keep them behind a Mutex so shared
     // playback references stay Sync. Only &mut self accesses the pipeline,
     // via get_mut(), so playback never needs to lock it.
-    pipeline: Option<Mutex<MediaPipeline>>,
+    pipeline: Option<Mutex<PlaybackPipeline>>,
     /// The next packet for `decoder`.
     cursor: PacketCursor,
     /// Whether the decoder's overlap equals a sequential decode's at
@@ -714,13 +741,19 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
                 let end_packet = self.end.div_ceil(1024);
                 let workers = MediaPipeline::workers_for(self.fast_threads, end_packet - index);
                 if workers > 1 {
-                    let worker = self
+                    let fast_dec = self
                         .decoder
                         .fast()
-                        .expect("fast workers require fast precision")
-                        .worker();
-                    self.pipeline = MediaPipeline::start(worker, workers, self.cursor, end_packet)
-                        .map(Mutex::new);
+                        .expect("fast workers require fast precision");
+                    let worker = fast_dec.worker();
+                    self.pipeline = if let Some(planner) = fast_dec.hoa_planner() {
+                        HoaMediaPipeline::start(worker, planner, workers, self.cursor, end_packet)
+                            .map(PlaybackPipeline::Hoa)
+                    } else {
+                        MediaPipeline::start(worker, workers, self.cursor, end_packet)
+                            .map(PlaybackPipeline::Discrete)
+                    }
+                    .map(Mutex::new);
                     if self.pipeline.is_none() {
                         self.fast_threads = 1;
                     }
@@ -737,6 +770,11 @@ impl<R: Source, D: ReaderBackend> Playback<R, D> {
                         match fast.finish_prepared(item.prepared, &mut self.samples) {
                             Ok((_, recycled)) => {
                                 pipeline.recycle(item.worker_id, recycled);
+                                if item.needs_resync
+                                    && let Some(planner) = fast.hoa_planner()
+                                {
+                                    pipeline.resync(planner);
+                                }
                                 self.cursor = item.next_cursor;
                                 self.synthesized = true;
                                 self.stats.decoded_packets += 1;

@@ -4,7 +4,7 @@ use crate::record::FieldValue;
 mod auxiliary;
 pub use auxiliary::{AuxiliaryPayload, SceneGraphPayload, SceneGraphState, TrimmingDeclaration};
 pub(crate) mod channels;
-mod hoa;
+pub(crate) mod hoa;
 #[cfg(test)]
 pub(crate) mod hoa_support_tests;
 mod hoa_remapping;
@@ -17,7 +17,7 @@ pub use hoa_source::{
     HoaSourceChannelSpectrum, HoaSourceLayoutData, PROFILE as HOA_SOURCE_LAYOUT_PROFILE,
     format_sha256 as hoa_source_layout_format_sha256,
 };
-mod hoa_controls;
+pub(crate) mod hoa_controls;
 pub use hoa_controls::PROFILE as HOA_SPATIAL_CONTROLS_PROFILE;
 pub use hoa_controls::format_sha256 as hoa_spatial_controls_format_sha256;
 pub use hoa_controls::frame_state_sha256 as hoa_frame_configuration_state_sha256;
@@ -29,9 +29,9 @@ pub use hoa_dynamic::{
 mod hoa_additive;
 mod hoa_ambient;
 pub use hoa_additive::{AmbientCombination, AmbientContribution, HoaAdditiveData};
-mod hoa_dynamic;
+pub(crate) mod hoa_dynamic;
 mod hoa_salient;
-mod hoa_salient_subbands;
+pub(crate) mod hoa_salient_subbands;
 mod hoa_transport;
 pub use channels::STATE_PROFILE as CHANNEL_STATE_PROFILE;
 pub use channels::{

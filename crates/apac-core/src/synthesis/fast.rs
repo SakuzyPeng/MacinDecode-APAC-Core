@@ -1,6 +1,6 @@
 //! Access to the frozen transform for effective TNS filters. Large spectral
 //! terms can cancel in the IMDCT even when the final PCM is within unity.
-use crate::synthesis::ChannelState;
+use crate::synthesis::{ChannelState, Engine};
 use crate::{FastDecoder, error::Result};
 
 impl FastDecoder {
@@ -18,8 +18,8 @@ impl FastDecoder {
     }
 }
 
-// The prefix scanner owns the committed DRC state. Both kinds of fast
-// synthesis commit their validated tails to that same state.
+// The prefix scanner owns the committed DRC and HOA state. Both kinds of fast
+// synthesis commit their validated state to that same scanner.
 impl crate::Decoder {
     pub(crate) fn fast_tail(
         &mut self,
@@ -31,5 +31,18 @@ impl crate::Decoder {
 
     pub(crate) fn set_fast_drc(&mut self, state: crate::inspect::DrcState) {
         self.drc = state;
+    }
+
+    pub(crate) fn hoa_state(&self) -> Option<&crate::frame::HoaState> {
+        match &self.engine {
+            Engine::Hoa { state, .. } => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_fast_hoa_state(&mut self, next: crate::frame::HoaState) {
+        if let Engine::Hoa { state, .. } = &mut self.engine {
+            *state = next;
+        }
     }
 }

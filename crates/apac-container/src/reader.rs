@@ -3,9 +3,10 @@
 use crate::{
     Packet, PacketSource, Range, ReaderBackend, ReaderDecoder,
     fast_pipeline::{FastPipeline, PipelineEvent, PreparedItem},
+    hoa_pipeline::HoaFastPipeline,
     reader_decoder::BackendMut,
 };
-use apac_core::{Decoder, FastDecoder, Precision, StreamKind, error::DecodeError};
+use apac_core::{Decoder, FastDecoder, FastHoaPlanner, Precision, StreamKind, error::DecodeError};
 use std::{
     fmt, thread,
     time::{Duration, Instant},
@@ -137,6 +138,42 @@ enum PassState {
     SourceFailed,
 }
 
+enum ReaderPipeline<E> {
+    Discrete(FastPipeline<E>),
+    Hoa(HoaFastPipeline<E>),
+}
+
+impl<E> ReaderPipeline<E> {
+    fn into_source_error(self) -> Option<E> {
+        match self {
+            Self::Discrete(p) => p.into_source_error(),
+            Self::Hoa(p) => p.into_source_error(),
+        }
+    }
+    fn recycle(&self, worker_id: usize, buf: Vec<f32>) {
+        match self {
+            Self::Discrete(p) => p.recycle(worker_id, buf),
+            Self::Hoa(p) => p.recycle(worker_id, buf),
+        }
+    }
+    fn resync(&mut self, planner: FastHoaPlanner) {
+        if let Self::Hoa(p) = self {
+            p.resync(planner);
+        }
+    }
+    fn next<S: PacketSource<Error = E>>(
+        &mut self,
+        source: &mut S,
+        range: Range,
+        read_time: &mut Duration,
+    ) -> PipelineEvent<E> {
+        match self {
+            Self::Discrete(p) => p.next(source, range, read_time),
+            Self::Hoa(p) => p.next(source, range, read_time),
+        }
+    }
+}
+
 /// Decodes a frame range of a [`PacketSource`] into interleaved `f32` PCM.
 ///
 /// ```no_run
@@ -174,7 +211,7 @@ pub struct Reader<S: PacketSource, D = Decoder> {
     decoder: D,
     precision: Precision,
     fast_threads: usize,
-    pipeline: Option<FastPipeline<S::Error>>,
+    pipeline: Option<ReaderPipeline<S::Error>>,
     access: Access,
     range: Range,
     samples: Vec<f32>,
@@ -367,7 +404,7 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
         if let Some(error) = self
             .pipeline
             .take()
-            .and_then(FastPipeline::into_source_error)
+            .and_then(ReaderPipeline::into_source_error)
         {
             self.state = PassState::SourceFailed;
             return Err(ReadError::Source(error));
@@ -432,12 +469,17 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
                     self.source.first_packet_index() + self.source.consumed_packets() < start
                 });
             if !scan && self.fast_threads > 1 && self.pipeline.is_none() {
-                let worker = self
+                let fast_dec = self
                     .decoder
                     .fast()
-                    .expect("fast workers require fast precision")
-                    .worker();
-                self.pipeline = FastPipeline::start(worker, self.fast_threads);
+                    .expect("fast workers require fast precision");
+                let worker = fast_dec.worker();
+                self.pipeline = if let Some(planner) = fast_dec.hoa_planner() {
+                    HoaFastPipeline::start(worker, planner, self.fast_threads)
+                        .map(ReaderPipeline::Hoa)
+                } else {
+                    FastPipeline::start(worker, self.fast_threads).map(ReaderPipeline::Discrete)
+                };
                 if self.pipeline.is_none() {
                     self.fast_threads = 1;
                 }
@@ -529,10 +571,16 @@ impl<S: PacketSource, D: ReaderBackend> Reader<S, D> {
                     stats.timings.fast_prepare += item.prepare_time;
                     stats.timings.fast_commit += commit;
                     stats.timings.packet += item.prepare_time + commit;
-                    self.pipeline
-                        .as_ref()
-                        .expect("prepared packet has a worker")
-                        .recycle(item.worker_id, recycled);
+                    let pipeline = self
+                        .pipeline
+                        .as_mut()
+                        .expect("prepared packet has a worker");
+                    pipeline.recycle(item.worker_id, recycled);
+                    if item.needs_resync
+                        && let Some(planner) = d.hoa_planner()
+                    {
+                        pipeline.resync(planner);
+                    }
                     frame
                 }
                 (Input::Raw(packet), BackendMut::Fast(d)) => {

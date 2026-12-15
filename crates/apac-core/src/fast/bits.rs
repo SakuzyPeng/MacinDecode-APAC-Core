@@ -38,6 +38,21 @@ impl<'a> FastBitReader<'a> {
     }
 
     #[inline]
+    pub(crate) fn set_end(&mut self, end_bit: usize) -> Result<(), ParseError> {
+        let limit = self.data.len().saturating_mul(8);
+        if end_bit < self.bit_pos || end_bit > limit {
+            return Err(ParseError::new(
+                self.bit_pos,
+                "truncated",
+                "bit end exceeds input bounds",
+            ));
+        }
+        self.end_bit = end_bit;
+        self.avail = self.avail.min((self.end_bit - self.bit_pos).min(64) as u32);
+        Ok(())
+    }
+
+    #[inline]
     pub(crate) fn avail(&self) -> u32 {
         self.avail
     }

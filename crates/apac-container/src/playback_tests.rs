@@ -1465,7 +1465,10 @@ fn fast_playback_limits_workers_before_allocation_and_after_seeks() {
 fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
     let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     for input in inputs(24) {
-        let discrete = matches!(input.kind, StreamKind::Stereo | StreamKind::Channels);
+        let fast_eligible = matches!(
+            input.kind,
+            StreamKind::Stereo | StreamKind::Channels | StreamKind::Hoa
+        );
         // Reference fast PCM from Reader::open_with_precision (single-threaded).
         let fast_ref = {
             let is_caf = input.file.starts_with(b"caff");
@@ -1481,7 +1484,7 @@ fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
                     1,
                 )
                 .unwrap();
-                assert_eq!(reader.fast_active(), discrete, "{}", input.name);
+                assert_eq!(reader.fast_active(), fast_eligible, "{}", input.name);
                 while let n @ 1.. = reader.read(&mut pcm).unwrap() {
                     out.extend(bits(&pcm[..n * input.channels]));
                 }
@@ -1495,7 +1498,7 @@ fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
                     1,
                 )
                 .unwrap();
-                assert_eq!(reader.fast_active(), discrete, "{}", input.name);
+                assert_eq!(reader.fast_active(), fast_eligible, "{}", input.name);
                 while let n @ 1.. = reader.read(&mut pcm).unwrap() {
                     out.extend(bits(&pcm[..n * input.channels]));
                 }
@@ -1513,8 +1516,8 @@ fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
             )
             .unwrap();
             assert_eq!(playback.precision(), Precision::Fast);
-            assert_eq!(playback.fast_active(), discrete, "{}", input.name);
-            if !discrete {
+            assert_eq!(playback.fast_active(), fast_eligible, "{}", input.name);
+            if !fast_eligible {
                 assert_eq!(playback.fast_threads(), 1, "{}", input.name);
                 assert!(playback.fast_decoder().is_none(), "{}", input.name);
             } else {
@@ -1534,7 +1537,7 @@ fn fast_playback_matches_fast_reader_and_threads_are_bit_identical() {
             assert_eq!(playback.read(&mut pcm).unwrap(), 0);
             assert_eq!(playback.position(), playback.frames());
 
-            if discrete {
+            if fast_eligible {
                 let max_diff = got
                     .iter()
                     .zip(&input.reference)
@@ -1823,6 +1826,117 @@ fn fast_playback_stops_at_failing_packet_and_recovers_from_source_error() {
         got.extend(take(&mut playback, u64::MAX));
         assert_eq!(got, fast_all, "threads={threads}");
     }
+}
+
+#[test]
+fn fast_hoa_parallel_playback_stops_at_failing_packet_and_recovers_from_source_error() {
+    let hoa_stream = streams()
+        .into_iter()
+        .find(|s| s.kind == StreamKind::Hoa)
+        .expect("HOA fixture stream");
+    let channels = Decoder::from_cookie(&hoa_stream.cookie)
+        .unwrap()
+        .info()
+        .channel_count as usize;
+    let good_packets = lengthened(&hoa_stream, 80).expect("lengthened HOA stream");
+
+    // 1. Corrupt packet 27 mid-stream (inside multi-threaded prefetch) stops atomically.
+    let mut failing_packets = good_packets[..40].to_vec();
+    failing_packets[27] = vec![0xff; 12];
+    let bad_file = caf(&hoa_stream.cookie, &failing_packets).unwrap();
+    let mut baseline = Playback::open_with_precision(
+        Media::open(Shared::new(&bad_file)).unwrap(),
+        PlaybackOptions::default(),
+        Precision::Fast,
+        1,
+    )
+    .unwrap();
+    assert!(baseline.fast_active());
+    let mut pcm = vec![0f32; 1024 * channels];
+    let mut fast_prefix = Vec::new();
+    let expected_err = loop {
+        match baseline.read(&mut pcm) {
+            Ok(n) => fast_prefix.extend(bits(&pcm[..n * channels])),
+            Err(err) => break err,
+        }
+    };
+    let stopped = 27 * 1024 - PRIMING as u64;
+    assert_eq!(baseline.position(), stopped);
+    assert!(matches!(
+        expected_err,
+        ReadError::Decode {
+            packet_index: Some(27),
+            ..
+        }
+    ));
+
+    let mut par = Playback::open_with_precision(
+        Media::open(Shared::new(&bad_file)).unwrap(),
+        PlaybackOptions::default(),
+        Precision::Fast,
+        4,
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    let err = loop {
+        match par.read(&mut pcm) {
+            Ok(n) => got.extend(bits(&pcm[..n * channels])),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(par.position(), stopped);
+    assert_eq!(got, fast_prefix);
+    assert_eq!(err, expected_err);
+    assert_eq!(par.read(&mut pcm).unwrap_err(), err);
+    assert_eq!(par.position(), stopped);
+    par.seek(4096).unwrap();
+    assert_eq!(
+        take(&mut par, 3000),
+        fast_prefix[4096 * channels..7096 * channels]
+    );
+
+    // 2. Recoverable source truncation on an 80-packet HOA stream (> 32-packet prefetch).
+    let good_file = caf(&hoa_stream.cookie, &good_packets).unwrap();
+    let fast_all = {
+        let mut p = Playback::open_with_precision(
+            Media::open(Shared::new(&good_file)).unwrap(),
+            PlaybackOptions::default(),
+            Precision::Fast,
+            1,
+        )
+        .unwrap();
+        take(&mut p, u64::MAX)
+    };
+    let shared = Shared::new(&good_file);
+    let mut par = Playback::open_with_precision(
+        Media::open(shared.clone()).unwrap(),
+        PlaybackOptions::default(),
+        Precision::Fast,
+        4,
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let n = par.read(&mut pcm).unwrap();
+        got.extend(bits(&pcm[..n * channels]));
+    }
+    shared.truncate(good_file.len() as u64 - good_file.len() as u64 / 4);
+    let err = loop {
+        match par.read(&mut pcm) {
+            Ok(n) => {
+                assert!(n > 0);
+                got.extend(bits(&pcm[..n * channels]));
+            }
+            Err(err) => break err,
+        }
+    };
+    assert!(matches!(err, ReadError::Source(_)), "{err:?}");
+    let pos = par.position();
+    assert_eq!(par.read(&mut pcm).unwrap_err(), err);
+    assert_eq!(par.position(), pos);
+    shared.replace(good_file);
+    got.extend(take(&mut par, u64::MAX));
+    assert_eq!(got, fast_all);
 }
 
 /// Benchmark inputs for `examples/realtime.rs`: every fixture stream

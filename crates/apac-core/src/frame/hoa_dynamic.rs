@@ -32,7 +32,7 @@ pub fn format_sha256(count: usize) -> &'static str {
         crate::tables::HOA_DYNAMIC_EXTENDED_FORMAT_SHA256
     }
 }
-pub(super) fn boundaries(count: usize, method: usize, short: bool) -> &'static [usize] {
+pub(crate) fn boundaries(count: usize, method: usize, short: bool) -> &'static [usize] {
     if count == 8 {
         if short {
             &crate::tables::HOA_DYNAMIC_SHORT_ENDS[method]

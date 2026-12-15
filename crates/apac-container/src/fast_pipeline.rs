@@ -23,6 +23,7 @@ pub(crate) struct PreparedItem {
     pub(crate) prepared: PreparedPacket,
     pub(crate) worker_id: usize,
     pub(crate) prepare_time: Duration,
+    pub(crate) needs_resync: bool,
 }
 
 pub(crate) enum PipelineEvent<E> {
@@ -219,6 +220,7 @@ impl<E> FastPipeline<E> {
                     prepared,
                     worker_id: w,
                     prepare_time,
+                    needs_resync: false,
                 });
             }
             if let Some(item) = self.ready.pop_front() {
@@ -251,7 +253,8 @@ pub(crate) struct MediaPreparedItem {
     pub(crate) next_cursor: PacketCursor,
     pub(crate) prepared: PreparedPacket,
     pub(crate) worker_id: usize,
-    payload_bytes: usize,
+    pub(crate) payload_bytes: usize,
+    pub(crate) needs_resync: bool,
 }
 
 #[derive(Debug)]
@@ -330,6 +333,7 @@ impl MediaPipeline {
                                 prepared,
                                 worker_id: idx,
                                 payload_bytes,
+                                needs_resync: false,
                             });
                         }
                         if rtx.send(out).is_err() {

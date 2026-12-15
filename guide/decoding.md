@@ -33,19 +33,28 @@ WAV 按其标准 speaker mask 的位顺序写入。7.1 和 7.1.4 的源顺序 `L
 
 输出 CAF 的音频编码是 LPCM；APAC 容器读取器仍只接受 APAC 音轨。`compare` 继续接受研究目录的 PCM 元数据，不直接读取 WAV／RF64／PCM CAF 文件。
 
-## 离散声道快速解码
+<a id="离散声道快速解码"></a>
+
+## 快速解码
 
 ```sh
 mapac decode-sq input.caf -o output.wav --fast --threads 4
+mapac decode-sq hoa.m4a -o output.caf --fast --access fast --start-frame 48000
 ```
 
 `--fast` 选择离散声道与单 ASC HOA 的快速数值实现，`--access fast` 选择范围起点之前的扫描方式，两项可以组合。省略 `--fast` 会使用冻结实现。组合流始终使用冻结实现。快速模式把 PCM 零统一写为正零，在同一构建中改变线程数不会改变 PCM 位模式。`--threads 1` 在调用线程执行，`0` 或省略线程数会自动选择最多 8 个工作线程。
 
-快速模式的报告标为 `apac-sq-fast-f32-v2` 和 `approximate_float32`。SQ 和 CAC 使用 Float32，有效 TNS 滤波及相应声道的窗口变换使用 Float64，以保留高阶滤波时的精度。范围报告的 `worker_preparation_sum` 是各工作线程准备已提交包的耗时之和，`ordered_commit` 是主线程顺序提交这些包的耗时，`calling_thread_decode` 记录单线程解码耗时。`packet_decode_and_synthesis` 为这三项之和。比较端到端速度请使用 `total`，并行执行时各包的处理时间会重叠。
+快速模式的报告标为 `apac-sq-fast-f32-v2` 和 `approximate_float32`。SQ、CAC 和 HOA 空间恢复使用 Float32，TNS 滤波使用 Float64。离散声道的有效 TNS 滤波器对应的窗口变换使用 Float64。HOA 包存在有效 TNS 滤波器时，恢复后频谱绝对值超过 4096 的输出声道使用 Float64 窗口变换。
+
+单 ASC HOA 快速解码的 `backend` 为 `rust_hoa_sq_drc_off_fast_f32_v2`，`hoa_numeric_profile` 和适用时的 `hoa_recovery_numeric_profile` 为 `apac-hoa-fast-f32-v1`。支持范围、包状态和布局沿用输入的 HOA 配置，显式指定 `--access` 时访问标识仍为 `apac-hoa-access-v1`。
+
+范围报告的 `worker_preparation_sum` 是各工作线程准备已提交包的耗时之和，`ordered_commit` 是主线程顺序提交这些包的耗时，`calling_thread_decode` 记录单线程解码耗时。`packet_decode_and_synthesis` 为这三项之和。比较端到端速度请使用 `total`，并行执行时各包的处理时间会重叠。
 
 Rust 调用方可通过 `Reader::open_with_precision` 和 `Playback::open_with_precision` 选择精度。两者的 `decoder()` 都提供实际的 `ReaderDecoder`，它持有最后提交的元数据和重叠样本。`Reader::read_with` 的回调也能访问它，调用方可在 `Reader::finish()` 后继续解码。`Reader::open`、`Playback::open` 和 `Playback::open_with` 保留原有的 `Decoder` 接口。
 
-`Playback::open_with_precision` 的 `threads` 指定快速解码的线程数上限。`1` 在调用线程解码，`0` 自动选择最多 8 个工作线程。实际线程数还受系统可用并行度和剩余批次数限制，只有一批或只能用一个线程时由调用线程解码。并行播放时，调用线程预读有效音频包，工作线程提前解码，调用线程按包序提交。排队中、解码中和已准备好但尚未取出的包共用 16 MiB 原始载荷额度。同一构建内，离散声道的索引和保存的 `.index` 文件可在快速与冻结模式间复用。
+`Reader` 和 `Playback` 的 `threads` 指定快速解码的线程数上限。实际线程数还受系统可用并行度和剩余批次数限制，只有一批或只能用一个线程时由调用线程解码。并行解码时，调用线程预读音频包，工作线程提前解码，调用线程按包序提交。排队中、解码中和已准备好但尚未取出的包共用 16 MiB 原始载荷额度。`Reader` 预读前为下一包预留空间。自定义 `PacketSource` 可实现 `max_packet_bytes()` 提供已验证的包长上限，默认按 16 MiB 预留。同一构建内，离散声道的索引和保存的 `.index` 文件可在快速与冻结模式间复用。
+
+直接使用 `FastHoaPlanner` 时，遇到 `HoaPlanOutcome::Sequential` 后，旧 planner 会让后续包也走顺序解码。按包序调用 `finish_prepared` 提交完队列后，从当前解码器重新调用 `hoa_planner()` 即可恢复并行渲染。`Reader` 和 `Playback` 自动处理这一步。
 
 ### 解码速度与 Apple AudioToolbox 对比
 
@@ -286,7 +295,7 @@ std::fs::write(&index_path, playback.save_index(&input)?)?;
 ```
 - **错误**：解码失败时，播放停在失败的包上：错误带包序号，位置不变，重试会得到相同的错误。这里不跳包、不猜测状态，所以该包之后的位置无法到达，之前的位置仍可 seek。读源错误同样不移动位置，来源恢复后可以重试。
 
-`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地用 `--fast` 启用离散声道快速解码（配合 `--threads N`，默认 `1` 走调用线程，`0` 自动选线程），可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。`--index-file PATH` 在 seek 前从 PATH 加载保存的索引（文件存在且与输入和构建相符时），索引建好或扩展后再保存回去，并打印加载、摘要和保存的耗时。索引路径必须与输入和 PCM 输出指向不同的文件。示例在索引的同一目录独占创建临时文件，写好后原子替换索引。HOA 和组合流不保存。不加 `--fast` 时，输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
+`crates/apac-container/examples/playback.rs` 按播放器的方式解码：先打开，可选地用 `--fast` 启用离散声道或单 ASC HOA 快速解码（配合 `--threads N`，默认 `1` 走调用线程，`0` 自动选线程），可选地建好完整索引（`--index`）或在第二个线程上用 `Indexer` 边解码边建（`--background`），再 seek 并写出原始 Float32，同时打印各阶段耗时。`--index-threads N` 让这两种方式用 N 个线程扫描离散声道流，索引和输出不变。`--index-file PATH` 在 seek 前从 PATH 加载保存的索引（文件存在且与输入和构建相符时），索引建好或扩展后再保存回去，并打印加载、摘要和保存的耗时。索引路径必须与输入和 PCM 输出指向不同的文件。示例在索引的同一目录独占创建临时文件，写好后原子替换索引。HOA 和组合流不保存。不加 `--fast` 时，输出与同范围的 `decode_file` 示例和 `decode-sq` 逐字节相同。
 
 ```sh
 cargo run --release -p apac-container --example playback -- input.m4a output.f32 --index --start 480000 --frames 8192
@@ -316,7 +325,7 @@ cargo run --release -p apac-container --example playback -- input.m4a output.f32
 
 这些数字绑定上述平台、版本和素材，不构成其他平台的运行验收。
 
-`crates/apac-container/examples/realtime.rs` 在任意 CAF／MP4 文件上测量同样的指标：每个文件从头到尾解码 `--repeat` 遍（默认 3；为 0 时只测建索引），可选 `--fast` 和 `--threads N` 测量离散声道快速流式解码，报告中位倍速、完整建索引的倍速（`--index-threads N` 时用 N 个线程），以及单次 `Playback::read`（至多一包、1024 帧）耗时的 p50／p99／最大值与 1024 帧时长之比。没有有效音频帧的文件以 `input has no valid audio frames` 报错，继续测量后续文件，最终退出码为 1。没有真实素材时，冻结状态夹具可以加长后写成 CAF／MP4 测试文件（默认每个 3000 包，约 64 s）作为可复现的基线：
+`crates/apac-container/examples/realtime.rs` 在任意 CAF／MP4 文件上测量同样的指标：每个文件从头到尾解码 `--repeat` 遍（默认 3；为 0 时只测建索引），可选 `--fast` 和 `--threads N` 测量离散声道或单 ASC HOA 快速流式解码，报告中位倍速、完整建索引的倍速（`--index-threads N` 时用 N 个线程），以及单次 `Playback::read`（至多一包、1024 帧）耗时的 p50／p99／最大值与 1024 帧时长之比。没有有效音频帧的文件以 `input has no valid audio frames` 报错，继续测量后续文件，最终退出码为 1。没有真实素材时，冻结状态夹具可以加长后写成 CAF／MP4 测试文件（默认每个 3000 包，约 64 s）作为可复现的基线：
 
 ```sh
 APAC_BENCH_DIR=bench-streams cargo test --release -p apac-container --lib write_benchmark_streams -- --ignored

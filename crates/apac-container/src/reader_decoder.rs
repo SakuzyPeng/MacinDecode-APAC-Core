@@ -9,9 +9,9 @@ use apac_core::{
 /// backend-specific APIs.
 #[derive(Clone)]
 pub enum ReaderDecoder {
-    /// Frozen arithmetic, including HOA and composite fallbacks.
+    /// Frozen arithmetic, including the composite fallback.
     Frozen(Box<Decoder>),
-    /// Discrete-channel fast arithmetic.
+    /// Fast arithmetic for discrete channels and single-ASC HOA.
     Fast(Box<FastDecoder>),
 }
 

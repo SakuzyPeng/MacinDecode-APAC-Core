@@ -10,6 +10,8 @@ pub const QUALIFICATION: &str = "independent_math_reference";
 pub const ACCESS_PROFILE: &str = "apac-sq-access-v1";
 pub const HOA_ACCESS_PROFILE: &str = "apac-hoa-access-v1";
 const CHANNELS_BACKEND: &str = "rust_channel_sq_cac_tns_bwe2_drc_off_f64_fft_v2";
+const HOA_FAST_BACKEND: &str = "rust_hoa_sq_drc_off_fast_f32_v2";
+const HOA_FAST_NUMERIC_PROFILE: &str = "apac-hoa-fast-f32-v1";
 const COMPOSITE_BACKEND: &str = "rust_hoa_multiple_asc_sq_drc_off_f64_fft_v2";
 const HOA_EXPANDED_BACKEND: &str = "rust_hoa_expanded_orders_sq_drc_off_f64_fft_v2";
 const HOA_PARTIAL_BACKEND: &str = "rust_hoa_partial_domain_sq_drc_off_f64_fft_v2";
@@ -211,6 +213,7 @@ pub(crate) struct Profiles {
     pub qualification: &'static str,
     pub channel_layout: Option<&'static str>,
     pub hoa_numeric: Option<&'static str>,
+    pub hoa_recovery: Option<&'static str>,
 }
 impl Profiles {
     pub fn for_decoder(decoder: &apac_container::ReaderDecoder) -> Self {
@@ -224,20 +227,22 @@ impl Profiles {
                 qualification: QUALIFICATION,
                 channel_layout: channel_layout_profile(d),
                 hoa_numeric: hoa_numeric_profile(d),
+                hoa_recovery: d.hoa().map(|c| c.recovery_numeric_profile()),
             },
             apac_container::ReaderDecoder::Fast(d) => Self {
-                backend: "rust_discrete_sq_drc_off_fast_f32_v2",
-                state: if d.info().kind == StreamKind::Stereo {
-                    identity::PACKET_STATE_PROFILE
+                backend: if d.is_hoa() {
+                    HOA_FAST_BACKEND
                 } else {
-                    identity::CHANNEL_STATE_PROFILE
+                    "rust_discrete_sq_drc_off_fast_f32_v2"
                 },
-                scope: discrete_scope(d.info()),
+                state: state_profile(d.scanner()),
+                scope: support_scope(d.scanner()),
                 sq: apac_core::FAST_NUMERIC_PROFILE,
                 cac: "apac-cac-fast-f32-v1",
                 qualification: "approximate_float32",
-                channel_layout: d.transport().channel_layout_profile(),
-                hoa_numeric: None,
+                channel_layout: channel_layout_profile(d.scanner()),
+                hoa_numeric: d.is_hoa().then_some(HOA_FAST_NUMERIC_PROFILE),
+                hoa_recovery: d.is_hoa().then_some(HOA_FAST_NUMERIC_PROFILE),
             },
         }
     }
@@ -332,6 +337,19 @@ mod tests {
                 if let Some(expected) = numeric {
                     assert_eq!(hoa_numeric_profile(&decoder), Some(expected), "{file}");
                 }
+                let fast = apac_core::FastDecoder::from_cookie(&cookie).unwrap();
+                let profiles =
+                    Profiles::for_decoder(&apac_container::ReaderDecoder::Fast(Box::new(fast)));
+                assert_eq!(profiles.backend, HOA_FAST_BACKEND, "{file}");
+                assert_eq!(profiles.state, state_profile(&decoder), "{file}");
+                assert_eq!(profiles.scope, support_scope(&decoder), "{file}");
+                assert_eq!(
+                    profiles.hoa_numeric,
+                    Some(HOA_FAST_NUMERIC_PROFILE),
+                    "{file}"
+                );
+                assert_eq!(profiles.hoa_recovery, profiles.hoa_numeric, "{file}");
+                assert!(profiles.channel_layout.is_none());
             }
         }
     }

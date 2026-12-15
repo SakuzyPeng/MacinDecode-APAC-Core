@@ -111,7 +111,7 @@ second starting ten seconds into a 48 kHz file:
   --start-frame 480000 --frames 48000 --access fast
 ```
 
-Discrete-channel inputs support optional approximate Float32 decoding with `--fast`. Frozen precision remains the default. See the [fast decoding guide](guide/decoding.md#离散声道快速解码) for threading and range access.
+Use `--fast` for approximate Float32 decoding of discrete channels and single-ASC HOA. Frozen precision remains the default and always applies to composite streams. See the [fast decoding guide](guide/decoding.md#快速解码) for threading and range access.
 
 For research or PCM comparison, `--out decoded` still creates raw `pcm.f32le`, `pcm.json` and
 `decode-sq.json`, with the existing **128 MiB** default limit. `--out` and `-o` are mutually exclusive.

@@ -12,8 +12,8 @@
 //! ```
 //!
 //! `--start` and `--frames` select valid-audio frames (priming excluded);
-//! `--fast` enables fast discrete-channel Float32 decoding (`Precision::Fast`;
-//! HOA and composite streams fall back to frozen precision) and `--threads N`
+//! `--fast` enables approximate Float32 decoding for discrete channels and
+//! single-ASC HOA. Composite streams use frozen precision. `--threads N`
 //! limits worker threads for fast streaming (`1` = calling thread, the
 //! default; `0` = auto up to 8).
 //! `--index` builds the whole seek index before seeking; `--background`

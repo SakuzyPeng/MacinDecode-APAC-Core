@@ -175,10 +175,53 @@ class PcmOutputTests(unittest.TestCase):
                         self.assertGreater(min(parts[:2]), 0)
                         self.assertEqual(parts[2], 0)
 
-    def test_fast_request_on_hoa_preserves_frozen_report_and_pcm(self):
+    def test_fast_hoa_reports_spatial_profiles_and_preserves_history_across_preroll(self):
+        fixture = Path(__file__).resolve().parents[1]/'data'/'hoa-dynamic-state-v1.json'
+        row = json.loads(fixture.read_text(encoding='utf-8'))['fixtures'][0]
+        packets = [bytes.fromhex(row[key]) for key in ('first', 'next', 'embedded_good', 'next')] * 4
         source = self.path('.caf')
-        packets = [hoa.packet({})[0]] * 2
-        source.write_bytes(caf(hoa.cookie(), packets, channels=16, layout_tag=(190 << 16) | 16)[0])
+        source.write_bytes(caf(bytes.fromhex(row['cookie']), packets, rate=44100, channels=16)[0])
+        args = ('--access', 'fast', '--start-frame', 3100)
+        ref_pcm, ref = self.raw(source, *args)
+        ref_settings = ref['pcm']['decoder_settings']['implementation']['value']
+        single = None
+        for threads in (1, 4, (1 << (8 * struct.calcsize('P'))) - 1):
+            with self.subTest(threads=threads):
+                pcm, report = self.raw(source, *args, '--fast', '--threads', threads)
+                settings = report['pcm']['decoder_settings']['implementation']['value']
+                self.assertTrue(1 <= report['fast_threads'] <= min(threads, 4))
+                self.assertEqual(report['access']['profile'], 'apac-hoa-access-v1')
+                self.assertEqual(report['numerical_qualification'], 'approximate_float32')
+                self.assertNotIn('channel_layout_profile', report)
+                for key, expected in (
+                    ('backend', 'rust_hoa_sq_drc_off_fast_f32_v2'),
+                    ('precision', 'fast'),
+                    ('numeric_profile', 'apac-sq-fast-f32-v2'),
+                    ('hoa_numeric_profile', 'apac-hoa-fast-f32-v1'),
+                    ('packet_state_profile', ref['packet_state_profile']),
+                ):
+                    self.assertEqual(report[key], expected)
+                    self.assertEqual(settings[key], expected)
+                self.assertEqual(settings['hoa_recovery_numeric_profile'], report['hoa_numeric_profile'])
+                for key in ('support_scope', 'hoa_dynamic_format_sha256', 'hoa_internal_order',
+                            'hoa_recovery_slot_count', 'hoa_descriptor_numeric_profile'):
+                    self.assertEqual(settings[key], ref_settings[key])
+                for key in ('metadata_before_output_sha256', 'metadata_after_processing_sha256'):
+                    self.assertEqual(report['access'][key], ref['access'][key])
+                self.assertEqual(len(pcm), len(ref_pcm))
+                if threads == 1:
+                    single = pcm
+                    self.assertTrue(any(pcm))
+                    self.assertTrue(all(abs(a - b) < 1e-4 for (a,), (b,) in zip(
+                        struct.iter_unpack('<f', pcm), struct.iter_unpack('<f', ref_pcm))))
+                else:
+                    self.assertEqual(pcm, single)
+
+    def test_fast_request_on_composite_preserves_frozen_report_and_pcm(self):
+        source = self.path('.m4a')
+        opts = dict(components=[dict(type=0, options=dict(channels=2)), shared.ambient()], profile=0)
+        packets = [shared.packet({}, **opts)[0]] * 2
+        source.write_bytes(mp4(shared.cookie(**opts), packets, channels=6)[0])
         ref_pcm, ref = self.raw(source, '--access', 'sequential')
         pcm, report = self.raw(source, '--access', 'sequential', '--fast', '--threads', 4)
         self.assertEqual(pcm, ref_pcm)

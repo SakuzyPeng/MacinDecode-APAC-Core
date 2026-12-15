@@ -6,7 +6,7 @@ use crate::{
 use crate::{implementation, input::Input, packets::ReplayRange};
 pub use apac_container::PcmFormat;
 use apac_container::{Access, PacketSource, PcmSpec, Reader, ReaderDecoder};
-use apac_core::{Decoder, Precision};
+use apac_core::Precision;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
@@ -245,12 +245,12 @@ fn decode_with_access(
     let fast_threads = reader.fast_threads();
     let (bundle, decoder, stats) = reader.finish()?;
     let profiles = implementation::Profiles::for_decoder(&decoder);
-    let frozen = match &decoder {
-        ReaderDecoder::Frozen(d) => Some(d.as_ref()),
-        ReaderDecoder::Fast(_) => None,
+    let scanner = match &decoder {
+        ReaderDecoder::Frozen(d) => d.as_ref(),
+        ReaderDecoder::Fast(d) => d.scanner(),
     };
-    let composite = frozen.and_then(Decoder::composite);
-    let hoa = frozen.and_then(Decoder::hoa);
+    let composite = scanner.composite();
+    let hoa = scanner.hoa();
     let drc_shared_used = decoder.metadata_state().drc.shared_syntax_used;
     let saved = stats.saved_frames;
     if saved != range.frames {
@@ -539,7 +539,7 @@ fn decode_with_access(
             .value
             .as_mut()
             .unwrap();
-        value["hoa_recovery_numeric_profile"] = json!(context.recovery_numeric_profile());
+        value["hoa_recovery_numeric_profile"] = json!(profiles.hoa_recovery);
         value["hoa_dynamic_format_sha256"] = json!(if context.dynamic_domains_extended() {
             crate::identity::hoa_dynamic_domains_format_sha256()
         } else if context.spatial_controls().flag_f {
@@ -576,7 +576,7 @@ fn decode_with_access(
             .as_mut()
             .unwrap();
         value["hoa_ambient_combination"] = json!(context.ambient_combination());
-        value["hoa_recovery_numeric_profile"] = json!(context.recovery_numeric_profile());
+        value["hoa_recovery_numeric_profile"] = json!(profiles.hoa_recovery);
     }
     if let Some((counts, method)) = hoa
         .and_then(|c| {

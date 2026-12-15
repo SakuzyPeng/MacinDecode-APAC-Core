@@ -60,10 +60,10 @@ enum Command {
         /// Container access: sequential (default), or fast prefix scanning with full input verification.
         #[arg(long, value_enum)]
         access: Option<apac_research::decode::SqAccessMode>,
-        /// Enable fast Float32 discrete-channel decoding (not bit-identical to frozen Float64; HOA/composite streams fall back to frozen).
+        /// Use approximate Float32 decoding for discrete channels and single-ASC HOA. Composite streams use frozen precision.
         #[arg(long, default_value_t = false)]
         fast: bool,
-        /// Worker threads for --fast (0 or omitted = automatic multi-core, 1 = single-threaded).
+        /// Worker limit for --fast (0 or omitted = automatic up to 8, 1 = calling thread). CPUs and remaining batches also limit workers.
         #[arg(long, requires = "fast")]
         threads: Option<usize>,
     },

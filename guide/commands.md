@@ -18,7 +18,9 @@
 | 查看原生文件信息、导出包和配置 | `inspect`、`scan`、`dump`、`collect-configs` | macOS |
 | 使用苹果参考编解码或生成测试信号 | `decode`、`replay`、`fixture` | macOS |
 
-独立解码使用 `decode-sq`，具体参数和 PCM 输出说明见[解码指南](decoding.md)。 CAF 外部布局标签有误时，可添加 `--input-layout 9.1.6` 等预设；它必须与 APAC 配置一致，不能强制重标输出，也不适用于 MP4／M4A。
+独立解码使用 `decode-sq`，具体参数和 PCM 输出说明见[解码指南](decoding.md)。CAF 外部布局标签有误时，可添加 `--input-layout 9.1.6` 等预设。它必须与 APAC 配置一致，不能强制重标输出，也不适用于 MP4／M4A。
+
+`decode-sq --fast` 为离散声道或单 ASC HOA 启用近似 Float32 解码。省略 `--fast` 时使用冻结精度，组合流始终使用冻结精度。`--threads N` 需要与 `--fast` 搭配，`1` 表示在调用线程解码，`0` 或省略时自动选择最多 8 个工作线程。对 CAF／MP4 输入，`--access fast` 可独立启用范围起点之前的状态扫描。详见[快速解码](decoding.md#快速解码)。
 
 ## 概览
 

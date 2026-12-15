@@ -41,14 +41,14 @@ The detailed guides are in Chinese; this quickstart is available in English.
 
 Versioned CLI packages and release notes are distributed through GitHub Releases. Open the version's **Assets** section and choose the archive for your computer. [GitHub Releases](https://github.com/SakuzyPeng/MacinDecode-APAC-Core/releases)
 
-| Your computer | v0.3.0 archive |
+| Your computer | v0.4.0 archive |
 | --- | --- |
-| Windows 10/11, 64-bit Intel / AMD PC | `mapac-v0.3.0-x86_64-pc-windows-msvc.zip` |
-| Linux, 64-bit Intel / AMD PC, glibc 2.35 or later (such as Ubuntu 22.04) | `mapac-v0.3.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon Mac (M1 or newer, tested on macOS 26) | `mapac-v0.3.0-aarch64-apple-darwin.tar.gz` |
+| Windows 10/11, 64-bit Intel / AMD PC | `mapac-v0.4.0-x86_64-pc-windows-msvc.zip` |
+| Linux, 64-bit Intel / AMD PC, glibc 2.35 or later (such as Ubuntu 22.04) | `mapac-v0.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon Mac (M1 or newer, tested on macOS 26) | `mapac-v0.4.0-aarch64-apple-darwin.tar.gz` |
 
 Extract the archive and run the executable from a terminal. Packages run without installing Rust or an additional decoder. Documentation, licenses and `build-info.json` are included, with an adjacent `.sha256` checksum file.
-v0.3.0 adds opt-in multithreaded decoding for discrete-channel streams. Distributed binaries return `bwe2-unavailable` for active BWE2 frames. [v0.3.0 release notes](guide/releases/v0.3.0.md) · [Download verification](guide/development.md#ci-与构建产物)
+v0.4.0 extends `--fast` to single-ASC HOA and accepts MP4/M4A tracks without an edit list when their duration matches the full media timeline. Distributed binaries return `bwe2-unavailable` for active BWE2 frames. [v0.4.0 release notes](guide/releases/v0.4.0.md) · [Download verification](guide/development.md#ci-与构建产物)
 
 Development packages are available under **Artifacts** in successful full Build runs as `mapac-TARGET`, containing a `mapac-TARGET-SHA12` archive. You can also build the current `main` branch. [Build workflow](https://github.com/SakuzyPeng/MacinDecode-APAC-Core/actions/workflows/build.yml) · [Source build](#building-from-source)
 
@@ -203,8 +203,11 @@ for packet in packets {
 
 Enable the `cac` feature on `apac-core` for streams using CAC. Use `Reader` for file decoding and
 bidirectional seeking, or `Media` / `Playback` / `Indexer` for fast opening, frame-exact seeking and
-background indexing in a player. See [decoding and library APIs](guide/decoding.md) for examples and limits.
-Generate API documentation with:
+background indexing in a player. Both discrete channels and single-ASC HOA support fast decoding
+via `Playback::open_with_precision` and parallel indexing via `extend_index_parallel` or `run_parallel`.
+Only discrete-channel indexes can be saved and reloaded. See [decoding and library APIs](guide/decoding.md) for examples and limits.
+
+The following command builds the API documentation and opens it in your browser.
 
 ```sh
 cargo +1.98.0 doc --no-deps -p apac-core -p apac-container --open
@@ -216,7 +219,7 @@ Detailed guides are in Chinese.
 
 | Document | Contents |
 | --- | --- |
-| [CLI version notes](guide/releases/v0.3.0.md) | Downloads, features and distribution scope for v0.3.0 |
+| [CLI version notes](guide/releases/v0.4.0.md) | Downloads, features and distribution scope for v0.4.0 |
 | [Command reference](guide/commands.md) | All subcommands, options, output files and exit codes |
 | [Decoding and library APIs](guide/decoding.md) | PCM output, range decoding, `Decoder`, `Reader` and `Playback` |
 | [Support boundaries](guide/support.md) | Supported paths, rejection conditions and numeric relationship to Apple's reference |

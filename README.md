@@ -174,7 +174,8 @@ cargo +1.98.0 test --locked -p mapac --test frame_parser --test config_parser
 
 ## 作为 Rust 库使用
 
-`apac-core` 是 `no_std` + `alloc` 的解码核心；`apac-container` 提供 CAF／MP4 读取和定位。
+`apac-core` 是 `no_std` + `alloc` 的解码核心。`apac-container` 提供 CAF／MP4 读取和定位。
+`apac-tools` 提供 `mapac` 使用的码流检查、音频导出和 PCM 比较接口，在 Rust 中用 `apac_tools` 导入。
 可移植 crate 通过 workspace lint 禁用 `unsafe`；macOS 的 AudioToolbox 参考代码单独放在 `apac-native`。
 
 ```rust
@@ -197,7 +198,7 @@ for packet in packets {
 以下命令会生成 API 文档并在浏览器中打开。
 
 ```sh
-cargo +1.98.0 doc --no-deps -p apac-core -p apac-container --open
+cargo +1.98.0 doc --no-deps -p apac-core -p apac-container -p apac-tools --open
 ```
 
 ## 文档

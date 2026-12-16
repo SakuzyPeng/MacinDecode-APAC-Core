@@ -1,6 +1,6 @@
 Rust dependency notices
 
-Cargo.lock SHA-256 7dbafe561b5cbaaf41d6a6b462ea9188b180e6ccf8c274e4adbb2872cc1788e8
+Cargo.lock SHA-256 7f448cb3d4aef74c5dd38525b311f1707137c760b7913965986edb2ea16ddd22
 
 Includes all locked external workspace dependencies across supported targets,
 including build and test dependencies. Each package retains its own license terms.

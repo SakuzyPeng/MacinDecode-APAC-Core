@@ -79,7 +79,7 @@ jobs:
           python -B scripts/generate_dependency_licenses.py --check
 
       - name: Test debug workspace and golden snapshots
-        run: cargo test --locked -p apac-core -p apac-container -p apac-research -p apac-cac -p apac-no-std-example -p apac-bwe2 --target "$BUILD_TARGET" --no-fail-fast
+        run: cargo test --locked -p apac-core -p apac-container -p apac-tools -p apac-cac -p apac-no-std-example -p apac-bwe2 --target "$BUILD_TARGET" --no-fail-fast
 
       - name: Test optional numerical features in isolation
         run: |
@@ -186,7 +186,7 @@ jobs:
           python -B scripts/generate_dependency_licenses.py --check
 
       - name: Build release executable
-        run: cargo build --locked --release --package mapac --package apac-research --bin mapac --example layout_presence --target "$BUILD_TARGET"
+        run: cargo build --locked --release --package mapac --package apac-tools --bin mapac --example layout_presence --target "$BUILD_TARGET"
 
       - name: Test PCM container exports and playback indexes
         run: |
@@ -198,7 +198,7 @@ jobs:
           PLAYBACK_EXAMPLE="$playback" python -B -m unittest discover -s scripts -p 'test_playback_index.py' -v
 
       - name: Test workspace
-        run: cargo test --locked --release -p apac-core -p apac-container -p apac-research -p apac-cac -p apac-no-std-example -p apac-bwe2 --target "$BUILD_TARGET" --no-fail-fast
+        run: cargo test --locked --release -p apac-core -p apac-container -p apac-tools -p apac-cac -p apac-no-std-example -p apac-bwe2 --target "$BUILD_TARGET" --no-fail-fast
 
       - name: Test optional numerical features in isolation
         run: |
@@ -210,8 +210,8 @@ jobs:
 
       - name: Build debug executables and test golden snapshots
         run: |
-          cargo build --locked --package mapac --package apac-research --bin mapac --example layout_presence --target "$BUILD_TARGET"
-          cargo test --locked --package apac-research --test golden_decode --target "$BUILD_TARGET"
+          cargo build --locked --package mapac --package apac-tools --bin mapac --example layout_presence --target "$BUILD_TARGET"
+          cargo test --locked --package apac-tools --test golden_decode --target "$BUILD_TARGET"
 
       - name: Clippy
         run: cargo clippy --locked --release --workspace --all-targets --target "$BUILD_TARGET" -- -D warnings

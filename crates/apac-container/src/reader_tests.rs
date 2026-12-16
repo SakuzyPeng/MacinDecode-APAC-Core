@@ -285,8 +285,8 @@ fn every_rejection_keeps_the_decode_sq_text() {
 
 #[test]
 fn the_hoa_rule_matches_the_report_profile_rule_on_the_streams() {
-    // apac-research's hoa_numeric_profile is Some exactly for HOA and
-    // composite decoders; the reader keys the packet-zero rule on the kind.
+    // apac-tools sets hoa_numeric_profile only for HOA and composite decoders.
+    // The reader keys the packet-zero rule on the decoder kind.
     for stream in streams() {
         let reader = open(&stream, None, None, Access::Sequential);
         let decoder = reader.decoder();

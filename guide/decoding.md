@@ -183,13 +183,13 @@ MP4 默认顺序模式也从第 0 包预热，不设 4096 包依赖搜索上限�
 
 访问计时分别记录初始化核验（含配置准备）、第二遍读取／收尾核验、前缀扫描、完整包解析与合成、独立合成耗时及总耗时；跨平台摘要排除计时。总计时截至最终解码报告写入之前，性能脚本另测包括进程启动在内的端到端时间，交替模式、丢弃首次热身并比较重复测量中位数。实际收益取决于工具启用情况、目标位置和 I/O。
 
-显式访问模式入口为 `apac_research::decode::decode_sq_with_access(input, destination, SqDecodeOptions { start_frame, frames }, SqAccessMode::Fast, limit)`；`SqDecodeOptions` 和 `SqAccessMode` 均从 `apac_research::decode` 导入，也可使用 `SqAccessMode::Sequential`。省略 CLI 访问选项时，旧报告形状和默认行为不变。数值模型、后端及容器规则标识保持原样，DRC／响度处理关闭和默认 128 MiB 限额仍适用。
+显式访问模式入口为 `apac_tools::decode::decode_sq_with_access(input, destination, SqDecodeOptions { start_frame, frames }, SqAccessMode::Fast, limit)`；`SqDecodeOptions` 和 `SqAccessMode` 均从 `apac_tools::decode` 导入，也可使用 `SqAccessMode::Sequential`。省略 CLI 访问选项时，旧报告形状和默认行为不变。数值模型、后端及容器规则标识保持原样，DRC／响度处理关闭和默认 128 MiB 限额仍适用。
 
 ## 库接口
 
 使用 `apac_container::CafReader::new_with_layout(source, &layout)` 可显式纠正容器声明，`CafReader::new` 保持严格校验。研究层入口为 `decode_sq_with_input_layout(input, destination, options, access, format, &layout, limit)`：`format=None` 表示研究目录，否则输出对应容器文件；`limit=None` 分别采用目录 128 MiB／文件不限大小。`parse_input_layout` 可将 CLI 使用的布局名称转换为 `ChannelLayout`。
 
-`apac_research::decode::decode_sq_to_file(input, destination, options, access, format, limit)` 提供与 CLI 相同的文件导出。`options` 沿用 `SqDecodeOptions`；`access: Option<SqAccessMode>` 沿用顺序／快速策略；`format` 为 `PcmFormat::{Wav,Rf64,Caf}`；`limit: Option<u64>` 的单位为字节，`None` 表示不限总大小。它返回文件模式的 JSON 报告，旧目录导出入口不变。
+`apac_tools::decode::decode_sq_to_file(input, destination, options, access, format, limit)` 提供与 CLI 相同的文件导出。`options` 沿用 `SqDecodeOptions`；`access: Option<SqAccessMode>` 沿用顺序／快速策略；`format` 为 `PcmFormat::{Wav,Rf64,Caf}`；`limit: Option<u64>` 的单位为字节，`None` 表示不限总大小。它返回文件模式的 JSON 报告，旧目录导出入口不变。
 
 已有解码样本的调用方可直接使用 `apac_container::{PcmFormat, PcmSpec, PcmWritePlan, PcmWriter}`：
 
@@ -217,7 +217,7 @@ let (file, result) = writer.finish()?;
 
 活跃 BWE2 需要 `apac-core` 的 `bwe2` feature（`mapac` 默认关闭，需显式外部输入），由可选的 `apac-bwe2` 加载显式外部 LSF 输入并提供谱恢复。不开启时仍解析控制位、索引、增益和复用关系；活跃声道以 `bwe2-unavailable` 拒绝，错误位偏移指向首个活跃声道的控制位。完整解码、快速扫描、HOA transport 和内嵌 preroll 使用同一检查，失败不提交状态。增益索引 0、准确零输入和启用的零频带 SCE 均不会绕过检查；CPE 因零 `max_sfb` 被门控为不活跃时仍可解码。
 
-`apac_core::Decoder` 是单包解码接口：`Decoder::new(&Config)`（或 `from_cookie`）按配置选择立体声、单 ASC 多声道、HOA 或组合流路径，不支持时返回带原因的错误；`info()` 给出采样率、声道数、每包 1024 帧、路径类型和布局；`decode(packet, &mut out)` 把 `1024 × channel_count` 个交错 Float32 样本写入调用方缓冲（不足时报错且不改状态），返回该包的统计 `FrameInfo`；`decode_vec` 返回新分配的样本；`advance(packet)` 只推进状态（快速定位用，之后须先完整解码前一包再导出 PCM）；`checkpoint()` 和 `restore(&checkpoint)` 保存、恢复两包之间的状态（见[播放](#播放media-与-playback)）；`reset()` 回到初始状态。内嵌帧、当前帧、尾部和全部声道合成都成功后才提交状态，失败及重置不会留下半个包的状态。解码路径不记录语法字段；backend、support_scope 等报告标识由 `apac_research::implementation` 根据所选路径给出。文件级入口为 `apac_research::decode::decode_sq` 和 `apac_research::decode::decode_sq_with_options`，后者接受 `(input, destination, SqDecodeOptions { start_frame, frames }, limit)`。这两个文件级入口均接受包目录、CAF 或受限 MP4／M4A 文件。直接使用单包接口时，调用者负责顺序与外部依赖，包目录入口会验证这些条件。
+`apac_core::Decoder` 是单包解码接口：`Decoder::new(&Config)`（或 `from_cookie`）按配置选择立体声、单 ASC 多声道、HOA 或组合流路径，不支持时返回带原因的错误；`info()` 给出采样率、声道数、每包 1024 帧、路径类型和布局；`decode(packet, &mut out)` 把 `1024 × channel_count` 个交错 Float32 样本写入调用方缓冲（不足时报错且不改状态），返回该包的统计 `FrameInfo`；`decode_vec` 返回新分配的样本；`advance(packet)` 只推进状态（快速定位用，之后须先完整解码前一包再导出 PCM）；`checkpoint()` 和 `restore(&checkpoint)` 保存、恢复两包之间的状态（见[播放](#播放media-与-playback)）；`reset()` 回到初始状态。内嵌帧、当前帧、尾部和全部声道合成都成功后才提交状态，失败及重置不会留下半个包的状态。解码路径不记录语法字段；backend、support_scope 等报告标识由 `apac_tools::implementation` 根据所选路径给出。文件级入口为 `apac_tools::decode::decode_sq` 和 `apac_tools::decode::decode_sq_with_options`，后者接受 `(input, destination, SqDecodeOptions { start_frame, frames }, limit)`。这两个文件级入口均接受包目录、CAF 或受限 MP4／M4A 文件。直接使用单包接口时，调用者负责顺序与外部依赖，包目录入口会验证这些条件。
 
 `apac_container::Reader` 把这个循环封装成范围解码接口，`decode-sq` 也走它：
 
@@ -230,7 +230,7 @@ reader.seek(other_start)?;                         // 双向；终点不变
 let (source, decoder, stats) = reader.finish()?;   // 补读剩余包，完成一致性校验
 ```
 
-- **数据来源**：`PacketSource` 统一 CAF、MP4（`apac-container`）和包目录（`apac-research`）。它提供流描述、帧范围、首包序号、是否允许快速访问，以及按遍读取的包。每一遍都从首包开始，读到末尾时与打开时的首遍核对，并重新扫描结构。
+- **数据来源**：`PacketSource` 统一 CAF、MP4（`apac-container`）和包目录（`apac-tools`）。它提供流描述、帧范围、首包序号、是否允许快速访问，以及按遍读取的包。每一遍都从首包开始，读到末尾时与打开时的首遍核对，并重新扫描结构。
 - **打开**：`Reader::open` 的配置检查顺序和拒绝文本与 `decode-sq` 一致。快速访问只用于 CAF/MP4；HOA 和组合流必须包含第 0 包；声道数和布局必须与 cookie 一致。传入已消费过包的来源（包括 `finish` 返回的来源）时，先补完当前遍的完整性校验，再倒回首包建立完整解码历史。
 - **读取**：`read` 每次返回下一包中落在范围内的帧数，读完返回 0。`read_with` 另外在输出起点那一包之前回调，供报告记录 `metadata_before_output_sha256`。`Sequential` 从首包起逐包完整解码；`Fast` 对输出前一包之前的前缀只推进状态，从那一包起完整解码。
 - **定位**：`seek(frame)` 接受窗口起点到当前范围终点之间的任意帧，结果与在该点新打开的 Reader 逐位相同。

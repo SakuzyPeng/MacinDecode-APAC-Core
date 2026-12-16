@@ -1,3 +1,6 @@
+//! Portable APAC tools for `mapac`. Inspect configurations with [`config::parse_cookie`],
+//! export audio with [`decode::decode_sq_to_file`] and compare PCM with [`compare::compare`].
+
 pub mod compare;
 pub mod config;
 pub mod decode;

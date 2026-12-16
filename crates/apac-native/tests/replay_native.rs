@@ -1,9 +1,9 @@
 #![cfg(target_os = "macos")]
 use apac_native::replay::replay;
 use apac_native::research::{self, FixtureOptions};
-use apac_research::compare;
-use apac_research::model::sha256;
-use apac_research::signal::{LayoutPreset, Signal};
+use apac_tools::compare;
+use apac_tools::model::sha256;
+use apac_tools::signal::{LayoutPreset, Signal};
 use serde_json::{Value, json};
 use std::{
     fs,

@@ -7,7 +7,7 @@
 //! structure, so a file that changes while it is read is rejected.
 //!
 //! On top of the readers, [`PacketSource`] describes any packet input
-//! (containers here, packet bundles in `apac-research`), [`Range`] selects a
+//! (containers here, packet bundles in `apac-tools`), [`Range`] selects a
 //! frame window from its packet table, and [`Reader`] decodes that window
 //! into interleaved `f32` PCM with sequential or fast access, bidirectional
 //! seeking and per-pass integrity verification.

@@ -15,7 +15,7 @@ python3 -B scripts/generate_dependency_licenses.py --check
 ## 可移植回归
 
 ```sh
-cargo +1.98.0 test --locked -p apac-core -p apac-container -p apac-research -p apac-cac -p apac-no-std-example -p apac-bwe2
+cargo +1.98.0 test --locked -p apac-core -p apac-container -p apac-tools -p apac-cac -p apac-no-std-example -p apac-bwe2
 cargo +1.98.0 test --locked -p mapac --test frame_parser --test config_parser
 cargo +1.98.0 test --locked -p mapac --no-default-features --test frame_parser
 cargo +1.98.0 clippy --locked --workspace --all-targets -- -D warnings

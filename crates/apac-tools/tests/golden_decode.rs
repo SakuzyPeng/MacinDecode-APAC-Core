@@ -7,7 +7,7 @@
 //! Regenerate deliberately with `APAC_GOLDEN_WRITE=1 cargo test --test golden_decode`.
 use apac_core::Decoder;
 use apac_core::inspect;
-use apac_research::config::parse_cookie;
+use apac_tools::config::parse_cookie;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -83,9 +83,9 @@ fn cookie_record(cookie: &[u8]) -> Value {
         "decoder": match Decoder::from_cookie(cookie) {
             Ok(d) => json!({
                 "channels": d.info().channel_count,
-                "backend": apac_research::implementation::backend(&d),
-                "state_profile": apac_research::implementation::state_profile(&d),
-                "support_scope": apac_research::implementation::support_scope(&d),
+                "backend": apac_tools::implementation::backend(&d),
+                "state_profile": apac_tools::implementation::state_profile(&d),
+                "support_scope": apac_tools::implementation::support_scope(&d),
                 "layout": sha(d.info().layout),
             }),
             Err(e) => json!({"error": e.to_string()}),

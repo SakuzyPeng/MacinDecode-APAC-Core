@@ -231,7 +231,7 @@ impl<R: Source> Media<R> {
 }
 
 /// Whether the first four bytes are `caff`, the rule
-/// `apac-research` applies to files.
+/// `apac-tools` applies to files.
 fn starts_with_caff<R: Source>(file: &mut R) -> Result<bool> {
     file.seek(SeekFrom::Start(0))?;
     let mut magic = [0; 4];

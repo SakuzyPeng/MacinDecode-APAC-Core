@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 use apac_native::research;
-use apac_research::{
+use apac_tools::{
     compare,
     error::{Error, Result},
     model::DrcConfiguration,
@@ -47,10 +47,10 @@ enum Command {
             conflicts_with = "out",
             value_name = "wav|rf64|caf"
         )]
-        format: Option<apac_research::decode::PcmFormat>,
+        format: Option<apac_tools::decode::PcmFormat>,
         /// Correct CAF layout tags only; must match APAC configuration. Names: mono, stereo, 5.1, 7.1, 7.1.4, 9.1.6, 22.2, hoa0..hoa3 (optional -n3d).
-        #[arg(long, value_parser = apac_research::decode::parse_input_layout, value_name = "LAYOUT")]
-        input_layout: Option<apac_research::model::ChannelLayout>,
+        #[arg(long, value_parser = apac_tools::decode::parse_input_layout, value_name = "LAYOUT")]
+        input_layout: Option<apac_tools::model::ChannelLayout>,
         /// Absolute valid-audio frame; container inputs warm up sequentially from packet zero.
         #[arg(long)]
         start_frame: Option<u64>,
@@ -59,7 +59,7 @@ enum Command {
         frames: Option<u64>,
         /// Container access: sequential (default), or fast prefix scanning with full input verification.
         #[arg(long, value_enum)]
-        access: Option<apac_research::decode::SqAccessMode>,
+        access: Option<apac_tools::decode::SqAccessMode>,
         /// Use approximate Float32 decoding for discrete channels and single-ASC HOA. Composite streams use frozen precision.
         #[arg(long, default_value_t = false)]
         fast: bool,
@@ -72,8 +72,8 @@ enum Command {
     /// Inspect SQ stages or complete channel/HOA packets from a validated packet bundle.
     ParsePackets {
         directory: PathBuf,
-        #[arg(long, value_enum, default_value_t = apac_research::parse_packets::ParseDepth::Prefix)]
-        depth: apac_research::parse_packets::ParseDepth,
+        #[arg(long, value_enum, default_value_t = apac_tools::parse_packets::ParseDepth::Prefix)]
+        depth: apac_tools::parse_packets::ParseDepth,
         #[arg(long)]
         output: PathBuf,
         /// Source packet index; omitted starts at the first stored packet, including preroll.
@@ -122,8 +122,8 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
         input_batch_packets: u32,
         /// Explicit native reference policy; default preserves host behavior.
-        #[arg(long, value_enum, default_value_t = apac_research::model::NativeProcessingPolicy::Default)]
-        processing_policy: apac_research::model::NativeProcessingPolicy,
+        #[arg(long, value_enum, default_value_t = apac_tools::model::NativeProcessingPolicy::Default)]
+        processing_policy: apac_tools::model::NativeProcessingPolicy,
     },
     /// Decode a short valid-frame range to interleaved Float32 + JSON.
     Decode {
@@ -187,7 +187,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
         return Ok((serde_json::to_value(result)?, if passed { 0 } else { 2 }));
     }
     if let Command::ParseCookie { file } = &cli.command {
-        let result = apac_research::config::parse_file(file)?;
+        let result = apac_tools::config::parse_file(file)?;
         let complete = result.is_complete();
         return Ok((serde_json::to_value(result)?, if complete { 0 } else { 2 }));
     }
@@ -199,7 +199,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
         packets,
     } = &cli.command
     {
-        return apac_research::parse_packets::parse_packets_with_depth(
+        return apac_tools::parse_packets::parse_packets_with_depth(
             directory,
             output,
             *start_packet,
@@ -223,7 +223,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
     {
         return Ok((
             {
-                let options = apac_research::decode::SqDecodeOptions {
+                let options = apac_tools::decode::SqDecodeOptions {
                     start_frame: *start_frame,
                     frames: *frames,
                     precision: if *fast {
@@ -242,9 +242,9 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                             .map(str::to_ascii_lowercase)
                             .as_deref()
                         {
-                            Some("wav" | "wave") => apac_research::decode::PcmFormat::Wav,
-                            Some("rf64") => apac_research::decode::PcmFormat::Rf64,
-                            Some("caf") => apac_research::decode::PcmFormat::Caf,
+                            Some("wav" | "wave") => apac_tools::decode::PcmFormat::Wav,
+                            Some("rf64") => apac_tools::decode::PcmFormat::Rf64,
+                            Some("caf") => apac_tools::decode::PcmFormat::Caf,
                             _ => {
                                 return Err(Error::new(
                                     "PCM output",
@@ -254,7 +254,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                         },
                     };
                     if let Some(layout) = input_layout {
-                        apac_research::decode::decode_sq_with_input_layout(
+                        apac_tools::decode::decode_sq_with_input_layout(
                             input,
                             path,
                             options,
@@ -264,7 +264,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                             cli.max_output_mib.map(|_| limit),
                         )?
                     } else {
-                        apac_research::decode::decode_sq_to_file(
+                        apac_tools::decode::decode_sq_to_file(
                             input,
                             path,
                             options,
@@ -275,7 +275,7 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                     }
                 } else if let Some(layout) = input_layout {
                     let out = out.as_ref().expect("clap requires a destination");
-                    apac_research::decode::decode_sq_with_input_layout(
+                    apac_tools::decode::decode_sq_with_input_layout(
                         input,
                         out,
                         options,
@@ -286,10 +286,10 @@ fn run(cli: Cli) -> Result<(Value, u8)> {
                     )?
                 } else if let Some(mode) = access {
                     let out = out.as_ref().expect("clap requires a destination");
-                    apac_research::decode::decode_sq_with_access(input, out, options, *mode, limit)?
+                    apac_tools::decode::decode_sq_with_access(input, out, options, *mode, limit)?
                 } else {
                     let out = out.as_ref().expect("clap requires a destination");
-                    apac_research::decode::decode_sq_with_options(input, out, options, limit)?
+                    apac_tools::decode::decode_sq_with_options(input, out, options, limit)?
                 }
             },
             0,

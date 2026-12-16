@@ -187,6 +187,8 @@ See [validation](guide/validation.md) for the full core, container, golden-snaps
 ## Using the Rust libraries
 
 `apac-core` is the `no_std` + `alloc` decoding core. `apac-container` provides CAF/MP4 reading and seeking.
+`apac-tools` provides the bitstream inspection, audio export and PCM comparison APIs used by `mapac`.
+Import it as `apac_tools` in Rust.
 The portable crates forbid `unsafe` through a workspace lint. AudioToolbox reference code lives separately
 in the macOS-only `apac-native` crate.
 
@@ -210,7 +212,7 @@ Only discrete-channel indexes can be saved and reloaded. See [decoding and libra
 The following command builds the API documentation and opens it in your browser.
 
 ```sh
-cargo +1.98.0 doc --no-deps -p apac-core -p apac-container --open
+cargo +1.98.0 doc --no-deps -p apac-core -p apac-container -p apac-tools --open
 ```
 
 ## Documentation

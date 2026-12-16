@@ -19,7 +19,7 @@ apac-cac = { version = "=0.4.0", path = "crates/apac-cac" }
 apac-bwe2 = { version = "=0.4.0", path = "crates/apac-bwe2" }
 apac-core = { version = "=0.4.0", path = "crates/apac-core" }
 apac-container = { version = "=0.4.0", path = "crates/apac-container" }
-apac-research = { version = "=0.4.0", path = "crates/apac-research" }
+apac-tools = { version = "=0.4.0", path = "crates/apac-tools" }
 apac-native = { version = "=0.4.0", path = "crates/apac-native" }
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

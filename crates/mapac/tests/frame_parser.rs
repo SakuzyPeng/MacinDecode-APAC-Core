@@ -1,8 +1,8 @@
 //! Synthetic syntax only: no real media cookie or packet is embedded here.
 use apac_core::Decoder;
 use apac_core::inspect::{FrameContext, FrameReport, parse_frame, parse_packet};
-use apac_research::config::{ParseStatus, parse_cookie};
-use apac_research::packets::MAX_PACKET_BUFFER;
+use apac_tools::config::{ParseStatus, parse_cookie};
+use apac_tools::packets::MAX_PACKET_BUFFER;
 use serde_json::json;
 
 #[derive(Default)]
@@ -333,9 +333,9 @@ fn packet_bit_mutations_preserve_coverage_or_return_bounded_errors() {
 
 mod bundles {
     use super::*;
-    use apac_research::model::*;
-    use apac_research::packets::PacketBundle;
-    use apac_research::parse_packets::parse_packets;
+    use apac_tools::model::*;
+    use apac_tools::packets::PacketBundle;
+    use apac_tools::parse_packets::parse_packets;
     use std::{
         fs,
         path::{Path, PathBuf},

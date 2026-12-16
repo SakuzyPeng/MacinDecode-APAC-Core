@@ -196,7 +196,7 @@ class CatalogAndWorkflowTests(unittest.TestCase):
         self.assertIn('runs-on: ubuntu-22.04',development)
         self.assertIn('!(startsWith(',development)
         self.assertIn('inputs.full_validation',development)
-        self.assertIn('cargo test --locked -p apac-core -p apac-container -p apac-research',development)
+        self.assertIn('cargo test --locked -p apac-core -p apac-container -p apac-tools',development)
         self.assertIn('--test frame_parser --test config_parser',development)
         self.assertIn('cargo clippy --locked --workspace',development)
         self.assertNotIn('--release',development)

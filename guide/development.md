@@ -8,10 +8,12 @@
 | `apac-cac` | 可选 CAC 逆混合和公式生成的旋转系数 |
 | `apac-bwe2` | 可选的 BWE2 数值恢复；原始 LSF 数据不分发 |
 | `apac-container` | CAF／MP4 读取，WAV／RF64／CAF 输出和定位 |
-| `apac-research` | 可移植报告、包目录和 CLI 驱动；不包含原始研究证据 |
+| `apac-tools` | 码流检查、包目录读取与校验、音频导出和 PCM 比较 |
 | `apac-native` | macOS 公开 AudioToolbox 参考工具 |
 | `mapac` | 命令行程序 |
 | `apac-no-std-example` | 无 std API 示例 |
+
+从已发布的 0.4.0 或更早版本迁移到当前源码时，将工具库的 Cargo 依赖名改为 `apac-tools`，Rust 导入路径改为 `apac_tools::`，例如 `use apac_tools::config::parse_cookie;`。模块和函数名保持不变，命令行程序仍叫 `mapac`。
 
 ## 默认构建
 
@@ -117,6 +119,6 @@ CI 复用依赖缓存；构建后的内部程序与验收记录保留一天，�
 cargo +1.98.0 package --workspace --exclude apac-no-std-example --locked
 ```
 
-先检查 `target/package` 下的归档和解包构建结果。发布顺序为 `apac-bwe2`、`apac-cac`、`apac-core`、`apac-container`、`apac-research`、`apac-native`、`mapac`。每个包发布后等待其可从索引解析，再发布依赖它的包。发行包的默认构建关闭 BWE2。`apac-bwe2` 归档只包含公开的数学数据和经核验的增益，启用该功能仍须显式提供外部 LSF 输入。
+先检查 `target/package` 下的归档和解包构建结果。发布顺序为 `apac-bwe2`、`apac-cac`、`apac-core`、`apac-container`、`apac-tools`、`apac-native`、`mapac`。每个包发布后等待其可从索引解析，再发布依赖它的包。发行包的默认构建关闭 BWE2。`apac-bwe2` 归档只包含公开的数学数据和经核验的增益，启用该功能仍须显式提供外部 LSF 输入。
 
 crates.io 构建的 `apac-container` 使用包内源码、精确依赖、锁文件和目标平台生成定位索引身份。源码检出构建使用 workspace 身份，两者之间的播放索引需重新生成。

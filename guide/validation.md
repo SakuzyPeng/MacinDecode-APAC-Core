@@ -23,6 +23,14 @@ cargo +1.98.0 clippy --locked --workspace --all-targets -- -D warnings
 
 这些检查覆盖语法、数值表、状态回滚、定位、容器输出和黄金快照。BWE2 拒绝用例包含长短窗、参数复用、增益索引 0、全零输入、HOA transport 和内嵌 preroll。黄金快照只证明当前实现的回归稳定，不等同独立数学验收；无 BWE2 默认快照与旧 opt-in 快照分别保存。
 
+## macOS 原生错误说明
+
+```sh
+cargo +1.98.0 test --locked -p apac-native -p mapac --lib --test replay_native --test native_cli
+```
+
+`apac-native` 单元测试使用人工 cookie 和模拟的组件身份，检查 [HOA 动态选择与指向性精度](support.md#macos-原生参考限制) 的提示条件。测试覆盖组件摘要与 UUID 错配、未完整解析的配置、无增益值的精度声明和其他 32 位元数据。回放与 CLI 集成测试实际调用本机 AudioToolbox。新系统的限制仍须用该系统组件和相同输入实测。
+
 ## CI 完整验收
 
 日常推送和 PR 在 Linux x64 上执行来源、覆盖清单、CI 门禁、打包、Rust 回归、PCM 容器输出和 Clippy 检查。

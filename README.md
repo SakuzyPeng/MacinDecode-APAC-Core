@@ -139,7 +139,7 @@ macOS 另有 `inspect`、`dump` 等参考工具，详细用法见[命令行参�
 CI 在 Windows Server 2022、Ubuntu 22.04 和 macOS 26 上构建并运行可移植测试。macOS 构建目标为 Apple Silicon。
 独立解码使用 `decode-sq`；`decode` 是 macOS 的 AudioToolbox 参考命令。
 
-macOS 27.2 的苹果参考后端对部分高阶 HOA 动态选择配置有限制，已提供版本限定的错误说明；详见[原生参考限制](guide/support.md#macos-272-原生参考限制)。独立解码支持零至十阶，每个 HOA 系数域最多 121 项。
+在已核验的 macOS 27.2 和 27.3 上，苹果参考后端的 HOA 动态选择最多允许 36 个内部系数。27.3 还限制部分声源指向性元数据的精度。遇到相关 `!dat` 错误时，见[原生参考限制](guide/support.md#macos-原生参考限制)。独立解码支持零至十阶，每个 HOA 系数域最多 121 项。
 
 ## 使用前了解
 

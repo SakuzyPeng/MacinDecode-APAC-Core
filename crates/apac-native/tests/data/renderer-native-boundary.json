@@ -1,0 +1,77 @@
+{
+  "description": "Artificial cookies from hoa_shared_vectors.cookie with one ambient(4) component and hoa_passive_vectors renderer controls. expected_bits is the macOS 27.3 diagnostic for a cookie setup !dat error.",
+  "cases": [
+    {
+      "name": "radiation-8-1",
+      "cookie_hex": "00000029646170610000000008001401800804200b3202184000005f00020014208218db0203f80404",
+      "complete": true,
+      "expected_bits": null
+    },
+    {
+      "name": "radiation-16-2",
+      "cookie_hex": "0000002c646170610000000008001401800804200b3202184000005f00020014208218db4403f80402000200",
+      "complete": true,
+      "expected_bits": null
+    },
+    {
+      "name": "radiation-32-1",
+      "cookie_hex": "0000002f646170610000000008001401800804200b3202184000005f00020014208218db8203f80000000400000004",
+      "complete": true,
+      "expected_bits": 32
+    },
+    {
+      "name": "radiation-32-2",
+      "cookie_hex": "0000002e646170610000000008001401800804200b3202184000005f00020014208218db8403f804020000000200",
+      "complete": true,
+      "expected_bits": 32
+    },
+    {
+      "name": "radiation-32-3",
+      "cookie_hex": "0000002b646170610000000008001401800804200b3202184000005f00020014208218db86000000010080",
+      "complete": true,
+      "expected_bits": 32
+    },
+    {
+      "name": "radiation-coefficients",
+      "cookie_hex": "00000033646170610000000008001401800804200b3202184000005f00020014208218dc20027f0000007f0000007f00000000",
+      "complete": true,
+      "expected_bits": null
+    },
+    {
+      "name": "global-origin",
+      "cookie_hex": "00000027646170610000000008001401800804200b3202184000005f000200163600420420c000",
+      "complete": true,
+      "expected_bits": null
+    },
+    {
+      "name": "matrix-inline-1",
+      "cookie_hex": "0000006a646170610000000008001401800804200b3202184000005f00020014208218f874402f80012000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "complete": true,
+      "expected_bits": null
+    },
+    {
+      "name": "unity-32",
+      "cookie_hex": "00000026646170610000000008001401800804200b3202184000005f00020014208218db8700",
+      "complete": true,
+      "expected_bits": 32
+    },
+    {
+      "name": "unity-64",
+      "cookie_hex": "00000026646170610000000008001401800804200b3202184000005f00020014208218dbc700",
+      "complete": true,
+      "expected_bits": 64
+    },
+    {
+      "name": "unsupported-double",
+      "cookie_hex": "0000002f646170610000000008001401800804200b3202184000005f00020014208218dbc600000000000000010080",
+      "complete": false,
+      "expected_bits": null
+    },
+    {
+      "name": "second-group-second-parameter",
+      "cookie_hex": "00000033646170610000000008001401800804200b3202184000005f00020014410a08656d100fe01008000db8600000001008",
+      "complete": true,
+      "expected_bits": 32
+    }
+  ]
+}

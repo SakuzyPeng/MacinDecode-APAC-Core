@@ -85,7 +85,13 @@ impl ChannelFrameContext {
     /// [`ChannelFrameContext::rejection`] before parsing packets.
     pub fn from_config(config: &config::Config) -> Self {
         let count = config.global.channels.unwrap_or(0);
-        let layout = crate::channel_layout::layout(count);
+        // The cookie's GlobalConfig declares the layout family; one channel
+        // count can carry several families (Atmos 5.1.2 vs 7.1, MPEG_5_1_D vs
+        // MPEG_5_1_A). Fall back to the count's default only for an unknown or
+        // non-tagged family.
+        let declared_family = config.component(0).layout_family.get().unwrap_or(0);
+        let layout = crate::channel_layout::layout_tagged(declared_family, count)
+            .or_else(|| crate::channel_layout::layout(count));
         let (family, level, types, labels, capacity) =
             layout.as_ref().map_or((0, 0, &[][..], &[][..], 0), |l| {
                 (l.family, l.level, l.types, l.labels, l.preroll_bytes)

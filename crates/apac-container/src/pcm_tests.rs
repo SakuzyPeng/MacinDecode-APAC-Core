@@ -66,15 +66,21 @@ fn emit(format: PcmFormat, spec: PcmSpec, samples: &[f32]) -> (Vec<u8>, PcmWrite
 
 #[test]
 fn wave_speaker_masks_and_channel_order_match_extensible_format() {
-    for (channels, mask, order) in [
-        (1, 0x4, vec![0]),
-        (2, 0x3, vec![0, 1]),
-        (6, 0x3f, vec![0, 1, 2, 3, 4, 5]),
-        (8, 0x63f, vec![0, 1, 2, 3, 6, 7, 4, 5]),
-        (12, 0x2d63f, vec![0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11]),
+    for (family, channels, mask, order) in [
+        (100, 1, 0x4, vec![0]),
+        (101, 2, 0x3, vec![0, 1]),
+        (121, 6, 0x3f, vec![0, 1, 2, 3, 4, 5]),
+        (124, 6, 0x3f, vec![1, 2, 0, 5, 3, 4]),
+        (128, 8, 0x63f, vec![0, 1, 2, 3, 6, 7, 4, 5]),
+        (194, 8, 0x503f, vec![0, 1, 2, 3, 4, 5, 6, 7]),
+        (192, 12, 0x2d63f, vec![0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11]),
     ] {
         let samples: Vec<_> = (0..channels * 2).map(|n| n as f32 + 0.25).collect();
-        let (raw, result) = emit(PcmFormat::Wav, spec(channels, 2), &samples);
+        let tagged = PcmSpec {
+            layout: ChannelLayout::discrete_tagged(family, channels).unwrap(),
+            ..spec(channels, 2)
+        };
+        let (raw, result) = emit(PcmFormat::Wav, tagged, &samples);
         assert_eq!(&raw[..4], b"RIFF");
         assert_eq!(u32le(&raw[4..]) as usize + 8, raw.len());
         let chunks = wave_chunks(&raw);

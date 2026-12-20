@@ -11,9 +11,6 @@ pub struct Layout {
     pub preroll_bytes: u64,
 }
 
-/// Capacities were read after AudioCodecs 7.0 ASP initialization at both rates.
-/// Component SHA-256: 826948774145d657788f3101cf36ad1103c230e9bb3712cb65bc56763fd297dd.
-
 /// The canonical discrete layout for a channel count, keyed by its default
 /// layout family. Used where only the channel count is known.
 pub fn layout(channels: u64) -> Option<Layout> {
@@ -37,6 +34,11 @@ pub fn layout(channels: u64) -> Option<Layout> {
 /// name several families with different channel orders: MPEG_5_1_A (121,
 /// `L R C LFE Ls Rs`) versus MPEG_5_1_D (124, `C L R Ls Rs LFE`), and 7.1 (128)
 /// versus Atmos 5.1.2 (194, height channels instead of rear surrounds).
+///
+/// Capacities of the count-default families were read after AudioCodecs 7.0
+/// ASP initialization at both rates.
+/// Component SHA-256: 826948774145d657788f3101cf36ad1103c230e9bb3712cb65bc56763fd297dd.
+/// The 124 and 194 rows are not measured that way; see their comments.
 pub fn layout_tagged(family: u64, channels: u64) -> Option<Layout> {
     let (level, types, labels, name, preroll_bytes): (u64, &[u8], &[&str], &str, u64) =
         match (family, channels) {
@@ -49,8 +51,11 @@ pub fn layout_tagged(family: u64, channels: u64) -> Option<Layout> {
                 "Surround51",
                 12288,
             ),
-            // MPEG_5_1_D: the encoder slot order the decoder preserves is
-            // C L R Ls Rs LFE, not the MPEG_5_1_A order above.
+            // MPEG_5_1_D. Unverified: the element grouping (SCE CPE CPE LFE) and
+            // labels follow the tag's channel order C L R Ls Rs LFE, not a
+            // decoded stream; level and capacity are copied from MPEG_5_1_A.
+            // A cookie with other elements fails the tce checks instead of
+            // decoding in this order.
             (124, 6) => (
                 1,
                 &[0, 1, 1, 3],
@@ -65,11 +70,13 @@ pub fn layout_tagged(family: u64, channels: u64) -> Option<Layout> {
                 "Surround71",
                 16384,
             ),
-            // Atmos_5_1_2: the two extra channels are height, not rear surround.
+            // Atmos_5_1_2: the two extra channels are front height, not rear
+            // surround. Elements and level 2 match a CarPlay cookie (APAC index
+            // 66); the capacity is copied from 7.1, not measured.
             (194, 8) => (
                 2,
                 &[1, 0, 3, 1, 1],
-                &["L", "R", "C", "LFE", "Ls", "Rs", "TFL", "TFR"],
+                &["L", "R", "C", "LFE", "Ls", "Rs", "Vhl", "Vhr"],
                 "Surround512",
                 16384,
             ),
@@ -146,12 +153,35 @@ mod tests {
         assert_eq!(surround71.family, 128);
         assert_eq!(atmos512.family, 194);
         assert_eq!(surround71.labels, &["L", "R", "C", "LFE", "Ls", "Rs", "Rls", "Rrs"]);
-        assert_eq!(atmos512.labels, &["L", "R", "C", "LFE", "Ls", "Rs", "TFL", "TFR"]);
+        assert_eq!(atmos512.labels, &["L", "R", "C", "LFE", "Ls", "Rs", "Vhl", "Vhr"]);
         // Same element grouping; only the semantic position of the last pair differs.
         assert_eq!(atmos512.types, surround71.types);
 
         // The count-based default still names the canonical family per count.
         assert_eq!(layout(6).unwrap().family, 121);
         assert_eq!(layout(8).unwrap().family, 128);
+        // A family with the wrong count is no layout.
+        assert!(layout_tagged(194, 6).is_none());
+        assert!(layout_tagged(124, 8).is_none());
+    }
+
+    /// The magic cookie of a CarPlay APAC stream (APAP field 18, offer index
+    /// 66), captured from an iPhone: it declares family 194 at bit 187.
+    const CARPLAY_512_COOKIE: [u8; 34] = [
+        0x00, 0x00, 0x00, 0x22, 0x64, 0x61, 0x70, 0x61, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x7c,
+        0x81, 0x80, 0x10, 0x04, 0x20, 0x00, 0x52, 0x19, 0x20, 0x18, 0x40, 0x01, 0x34, 0x03, 0x20,
+        0xe0, 0x06, 0x46, 0x00,
+    ];
+
+    #[test]
+    fn a_carplay_512_cookie_opens_as_atmos_512() {
+        let config = crate::Config::parse(&CARPLAY_512_COOKIE).unwrap();
+        let context = crate::frame::ChannelFrameContext::from_config(&config);
+        assert_eq!(context.rejection(), None);
+        assert_eq!(context.channel_labels(), ["L", "R", "C", "LFE", "Ls", "Rs", "Vhl", "Vhr"]);
+        assert_eq!(context.channel_layout().unwrap().tag, (194 << 16) | 8);
+        let decoder = crate::Decoder::new(&config).unwrap();
+        assert_eq!(decoder.info().channel_count, 8);
+        assert_eq!(decoder.info().sample_rate_hz, 48000);
     }
 }

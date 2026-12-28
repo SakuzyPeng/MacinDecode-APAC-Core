@@ -293,13 +293,21 @@ fn header_with_layout<R: Source>(
             .expect("qualified stream layout")
             .clone()
     } else {
-        layout.ok_or_else(|| {
-            invalid(
-                b"kuki",
-                kuki.offset,
-                "this channel count requires a qualified HOA ASC",
-            )
-        })?
+        // The cookie's declared family picks among the layouts of one channel
+        // count (Atmos 5.1.2 194 or 7.1 128 for 8, MPEG_5_1_D 124 or
+        // MPEG_5_1_A 121 for 6); the count's default otherwise.
+        parsed
+            .component_layout_tag(0)
+            .and_then(|tag| u32::try_from(tag >> 16).ok())
+            .and_then(|family| ChannelLayout::discrete_tagged(family, channels))
+            .or(layout)
+            .ok_or_else(|| {
+                invalid(
+                    b"kuki",
+                    kuki.offset,
+                    "this channel count requires a qualified HOA ASC",
+                )
+            })?
     };
     let layout_tag = output_layout.tag;
     for (key, value, want) in [

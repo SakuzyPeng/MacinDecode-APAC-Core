@@ -211,12 +211,16 @@ fn wave_layout(spec: &PcmSpec) -> Result<(u32, Vec<usize>)> {
         (0x0064_0001, 1) => Some((0x4, vec![0])),
         (0x0065_0002, 2) => Some((0x3, vec![0, 1])),
         (0x0079_0006, 6) => Some((0x3f, (0..6).collect())),
+        // MPEG_5_1_D C L R Ls Rs LFE to WAV's FL FR FC LFE BL BR.
+        (0x007c_0006, 6) => Some((0x3f, vec![1, 2, 0, 5, 3, 4])),
         (0x0080_0008, 8) => Some((0x63f, vec![0, 1, 2, 3, 6, 7, 4, 5])),
+        // Atmos 5.1.2: FL FR FC LFE BL BR TFL TFR, already in WAV order.
+        (0x00c2_0008, 8) => Some((0x503f, (0..8).collect())),
         (0x00c0_000c, 12) => Some((0x2d63f, vec![0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11])),
         _ => None,
     };
     if let Some(mapping) = mapping
-        && ChannelLayout::discrete(spec.channels)
+        && ChannelLayout::discrete_tagged(spec.layout.tag >> 16, spec.channels)
             .is_some_and(|layout| layout.equivalent(&spec.layout))
     {
         return Ok(mapping);

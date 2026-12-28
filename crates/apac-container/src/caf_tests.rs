@@ -15,13 +15,16 @@ fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out
 }
 fn fixture() -> Vec<u8> {
+    fixture_with(2, COOKIE)
+}
+fn fixture_with(channels: u32, cookie: &[u8]) -> Vec<u8> {
     let mut out = b"caff\0\x01\0\0".to_vec();
     let mut desc = 48000f64.to_be_bytes().to_vec();
-    for n in [u32::from_be_bytes(*b"apac"), 0, 0, 1024, 2, 0] {
+    for n in [u32::from_be_bytes(*b"apac"), 0, 0, 1024, channels, 0] {
         desc.extend(n.to_be_bytes());
     }
     out.extend(chunk(b"desc", &desc));
-    out.extend(chunk(b"kuki", COOKIE));
+    out.extend(chunk(b"kuki", cookie));
     let mut pakt = 2i64.to_be_bytes().to_vec();
     pakt.extend(1900i64.to_be_bytes());
     pakt.extend(100i32.to_be_bytes());
@@ -142,6 +145,29 @@ fn unknown_chunks_are_skipped_but_their_headers_are_checked() {
     t.change(raw.len() as u64 - 13, &999i64.to_be_bytes());
     assert!(r.verify_remaining().is_err());
 }
+/// A CarPlay APAC cookie (offer index 66) declaring Atmos 5.1.2, family 194.
+const CARPLAY_512_COOKIE: &[u8] = &[
+    0x00, 0x00, 0x00, 0x22, 0x64, 0x61, 0x70, 0x61, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x7c, 0x81, 0x80,
+    0x10, 0x04, 0x20, 0x00, 0x52, 0x19, 0x20, 0x18, 0x40, 0x01, 0x34, 0x03, 0x20, 0xe0, 0x06, 0x46, 0x00,
+];
+
+#[test]
+fn an_atmos_512_cookie_opens_with_its_declared_layout() {
+    let atmos512 = (194u32 << 16) | 8;
+    let mut raw = fixture_with(8, CARPLAY_512_COOKIE);
+    let mut chan = atmos512.to_be_bytes().to_vec();
+    chan.extend([0; 8]);
+    raw.extend(chunk(b"chan", &chan));
+    let t = Shared::new(&raw);
+    let r = open(&t).unwrap();
+    assert_eq!(r.track().layout.tag, atmos512);
+    assert_eq!(r.summary().layout_source, "chan");
+    // A chan chunk naming 7.1 for the same count disagrees with the cookie.
+    let offset = r.structure.chunks[b"chan"].offset;
+    t.change(offset, &((128u32 << 16) | 8).to_be_bytes());
+    assert!(open(&t).is_err());
+}
+
 #[test]
 fn stereo_layout_and_cookie_must_agree_with_description() {
     let mut raw = fixture();

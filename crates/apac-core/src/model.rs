@@ -78,6 +78,18 @@ impl ChannelLayout {
             Some(layout.name.into()),
         ))
     }
+    /// The qualified discrete layout for a layout family and channel count,
+    /// including the families that share a count with the default
+    /// (MPEG_5_1_D 124, Atmos 5.1.2 194); `None` for any other pair.
+    pub fn discrete_tagged(family: u32, channels: u32) -> Option<Self> {
+        let layout =
+            crate::channel_layout::layout_tagged(u64::from(family), u64::from(channels))?;
+        Some(Self::tagged(
+            (family << 16) | channels,
+            channels,
+            Some(layout.name.into()),
+        ))
+    }
 }
 
 #[cfg(test)]
